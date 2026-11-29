@@ -15,6 +15,7 @@ import branchRoutes from './modules/branches/branches.routes.js';
 import courseRoutes from './modules/courses/courses.routes.js';
 import leadRoutes from './modules/leads/leads.routes.js';
 import notificationRoutes from './modules/notifications/notifications.routes.js';
+import deviceRoutes from './modules/devices/devices.routes.js';
 import dashboardRoutes from './modules/dashboard/dashboard.routes.js';
 import metaRoutes from './modules/meta/meta.routes.js';
 import { tiktokRouter, snapchatRouter } from './modules/platforms/index.js';
@@ -102,6 +103,7 @@ export function createApp() {
   app.use('/api/courses', courseRoutes);
   app.use('/api/leads', leadRoutes);
   app.use('/api/notifications', notificationRoutes);
+  app.use('/api/devices', deviceRoutes);
   app.use('/api/dashboard', dashboardRoutes);
   app.use('/api/meta', metaRoutes);
   app.use('/api/tiktok', tiktokRouter);

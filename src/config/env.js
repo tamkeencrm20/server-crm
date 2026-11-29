@@ -60,6 +60,15 @@ const schema = z.object({
   SNAPCHAT_ACCESS_TOKEN: z.string().optional(),
   SNAPCHAT_API_VERSION: z.string().default('v1'),
 
+  /**
+   * The Firebase service account, as the whole JSON blob rather than a path.
+   * Railway has no filesystem to keep a key file on, and a key committed
+   * next to the code is a key published to the world.
+   *
+   * Push notifications are simply off when it is absent; nothing else is.
+   */
+  FIREBASE_SERVICE_ACCOUNT: z.string().optional(),
+
   // A lead arriving again within this window is treated as a duplicate.
   LEAD_DEDUPE_WINDOW_DAYS: z.coerce.number().int().nonnegative().default(30),
   // A "new" lead untouched for this long raises a stale alert.

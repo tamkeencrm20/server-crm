@@ -1,6 +1,7 @@
 import Notification from '../models/Notification.js';
 import { NOTIFICATION_TYPE } from '../config/constants.js';
 import { emitTo, room } from './realtime.js';
+import { pushToUsers } from './push.service.js';
 import logger from '../utils/logger.js';
 
 /**
@@ -13,6 +14,18 @@ export async function notify({ user, type, title, body, lead, link }) {
   try {
     const doc = await Notification.create({ user, type, title, body, lead, link });
     emitTo(room.user(user), 'notification:new', doc.toJSON());
+
+    // The socket reaches whoever has the app open; this reaches everyone
+    // else. Deliberately not awaited — a phone that is off or a slow round
+    // trip to Firebase must not hold up the request that caused this, and
+    // the notification is already stored and delivered to anyone watching.
+    pushToUsers([user], {
+      title,
+      body,
+      link,
+      data: { type, leadId: lead ? String(lead) : '' },
+    }).catch((err) => logger.error('Push delivery failed', err));
+
     return doc;
   } catch (err) {
     logger.error('Failed to create notification', err);

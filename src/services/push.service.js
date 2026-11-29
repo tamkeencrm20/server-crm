@@ -18,25 +18,6 @@ import Device from '../models/Device.js';
  * is no WhatsApp integration here.
  */
 
-/**
- * Read the credential, accepting either the raw JSON or a base64 copy of it.
- *
- * The raw form is one long line containing quotes and the literal 
-
- * sequences inside private_key, and deployment dashboards mangle exactly
- * that — the same editor already turned a quoted JSON map into something
- * unparseable once in this project. Base64 has none of those characters, so
- * it survives any text box, and `base64 -w0 key.json` is one command.
- *
- * Detection is by shape rather than a separate variable: valid JSON for this
- * file always starts with a brace, and base64 never does.
- */
-function decodeCredential(value) {
-  const trimmed = value.trim();
-  if (trimmed.startsWith('{')) return trimmed;
-  return Buffer.from(trimmed, 'base64').toString('utf8');
-}
-
 let messaging = null;
 let initError = null;
 
@@ -58,7 +39,7 @@ function client() {
   }
 
   try {
-    const credentials = JSON.parse(decodeCredential(env.FIREBASE_SERVICE_ACCOUNT));
+    const credentials = JSON.parse(env.FIREBASE_SERVICE_ACCOUNT);
     const app = getApps().length > 0
       ? getApps()[0]
       : initializeApp({ credential: cert(credentials) });
@@ -77,6 +58,32 @@ function client() {
 
 export function pushConfigured() {
   return Boolean(env.FIREBASE_SERVICE_ACCOUNT) && !initError;
+}
+
+/**
+ * Whether push is genuinely working, for the health endpoint.
+ *
+ * Deliberately starts the SDK rather than just checking that the variable
+ * exists. A credential that is present but truncated, double-quoted by a
+ * deployment dashboard, or simply the wrong file fails only at
+ * initialisation — and until something tries, the server looks perfectly
+ * healthy while notifying nobody.
+ *
+ * The project id is returned too. It is the public half of the credential
+ * and identifies no secret, but it is the one value that distinguishes
+ * "pointed at the right Firebase project" from "pointed at someone else's".
+ */
+export function pushStatus() {
+  const ready = Boolean(client());
+  let projectId = null;
+  if (env.FIREBASE_SERVICE_ACCOUNT) {
+    try {
+      projectId = JSON.parse(env.FIREBASE_SERVICE_ACCOUNT).project_id ?? null;
+    } catch {
+      projectId = null;
+    }
+  }
+  return { ready, projectId };
 }
 
 /**

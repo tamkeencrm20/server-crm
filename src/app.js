@@ -16,6 +16,7 @@ import courseRoutes from './modules/courses/courses.routes.js';
 import leadRoutes from './modules/leads/leads.routes.js';
 import notificationRoutes from './modules/notifications/notifications.routes.js';
 import deviceRoutes from './modules/devices/devices.routes.js';
+import { pushStatus } from './services/push.service.js';
 import dashboardRoutes from './modules/dashboard/dashboard.routes.js';
 import metaRoutes from './modules/meta/meta.routes.js';
 import { tiktokRouter, snapchatRouter } from './modules/platforms/index.js';
@@ -92,6 +93,22 @@ export function createApp() {
          */
         metaPagesMapped: Object.keys(env.metaPageBranches).length,
         metaPageTokens: Object.keys(env.metaPageTokens).length,
+
+        /**
+         * Whether push notifications are actually working, and which Firebase
+         * project they go to.
+         *
+         * The credential is a long JSON blob pasted into a deployment
+         * dashboard, and every way it can arrive wrong — truncated, double
+         * quoted, the wrong file — produces the same silence: the API looks
+         * healthy and simply never notifies anyone. The project id is the
+         * public half of the credential and identifies nothing secret, so it
+         * can be read from outside to tell "not configured" apart from
+         * "configured and broken".
+         */
+        pushReady: pushStatus().ready,
+        pushProject: pushStatus().projectId,
+
         time: new Date().toISOString(),
       },
     });

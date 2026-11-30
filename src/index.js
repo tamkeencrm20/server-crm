@@ -5,9 +5,13 @@ import { connectDatabase, disconnectDatabase } from './config/db.js';
 import { createApp } from './app.js';
 import { initRealtime } from './services/realtime.js';
 import { startJobs } from './jobs/index.js';
+import { revivePushTokensRetiredByBug } from './services/push.service.js';
 
 async function main() {
   await connectDatabase();
+
+  // One-time repair, safe to run on every boot.
+  await revivePushTokensRetiredByBug();
 
   const app = createApp();
   const server = http.createServer(app);

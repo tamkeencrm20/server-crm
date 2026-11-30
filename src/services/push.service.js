@@ -157,12 +157,49 @@ export async function pushToUsers(userIds, { title, body, link, data = {} } = {}
   const ids = [...new Set(userIds.filter(Boolean).map(String))];
   if (ids.length === 0) return { sent: 0, failed: 0, skipped: false };
 
+  // The devices, each with the language its owner reads. Everything in this
+  // system carries its text in both, and Firebase takes one string — so the
+  // choice has to be made here, per recipient, and it needs the owner.
   const devices = await Device.find({ user: { $in: ids }, failedAt: null })
-    .select('token')
+    .select('token user')
+    .populate('user', 'locale')
     .lean();
   if (devices.length === 0) return { sent: 0, failed: 0, skipped: false };
 
-  const tokens = devices.map((d) => d.token);
+  // One send per language rather than per person: a branch is rarely more
+  // than two groups, and Arabic text must not reach a colleague reading
+  // English simply because they share a notification.
+  const byLocale = new Map();
+  for (const device of devices) {
+    const locale = device.user?.locale === 'en' ? 'en' : 'ar';
+    if (!byLocale.has(locale)) byLocale.set(locale, []);
+    byLocale.get(locale).push(device.token);
+  }
+
+  let sent = 0;
+  let failed = 0;
+
+  for (const [locale, localeTokens] of byLocale) {
+    // eslint-disable-next-line no-await-in-loop
+    const result = await sendBatch(fcm, localeTokens, {
+      title: localize(title, locale),
+      body: localize(body, locale),
+      link,
+      data,
+    });
+    sent += result.sent;
+    failed += result.failed;
+  }
+
+  return { sent, failed, skipped: false };
+}
+
+/**
+ * One language's worth of tokens.
+ *
+ * @returns {Promise<{sent:number, failed:number}>}
+ */
+async function sendBatch(fcm, tokens, { title, body, link, data }) {
 
   // Data-only beneath the notification: the service worker reads these to
   // decide where a tap should land, and they survive when the browser draws
@@ -175,8 +212,11 @@ export async function pushToUsers(userIds, { title, body, link, data = {} } = {}
     },
     webpush: {
       notification: {
-        icon: '/icons/icon-192.png',
-        badge: '/icons/badge-72.png',
+        // These live at the site root; there is no /icons/ directory, and a
+        // 404 here costs the notification its logo on every platform that
+        // bothers to fetch it.
+        icon: '/icon-192.png',
+        badge: '/icon-192.png',
         // Replaces an earlier notification about the same lead instead of
         // stacking five of them on the lock screen. Anything without a lead
         // — a test, a system message — is left untagged so it can never
@@ -187,7 +227,10 @@ export async function pushToUsers(userIds, { title, body, link, data = {} } = {}
         dir: 'rtl',
         lang: 'ar',
       },
-      fcmOptions: { link: link ?? '/' },
+      // Absolute and https, which is what FCM requires here. A relative
+      // path is answered with invalid-argument — the same error that used
+      // to get the phone struck off the list for a fault of ours.
+      fcmOptions: { link: absoluteLink(link) },
     },
     android: { priority: 'high' },
     apns: { payload: { aps: { sound: 'default' } } },
@@ -196,20 +239,68 @@ export async function pushToUsers(userIds, { title, body, link, data = {} } = {}
   try {
     const result = await fcm.sendEachForMulticast({ tokens, ...message });
     await retireDeadTokens(result.responses, tokens);
-    return { sent: result.successCount, failed: result.failureCount, skipped: false };
+
+    // Say what went wrong, with the code. A silent failureCount is how a
+    // malformed message went unnoticed for days while everyone assumed the
+    // phones were at fault.
+    if (result.failureCount > 0) {
+      const reasons = [
+        ...new Set(result.responses.filter((r) => !r.success).map((r) => r.error?.code ?? 'unknown')),
+      ];
+      logger.error(
+        `Push: ${result.failureCount}/${tokens.length} failed — ${reasons.join(', ')}`,
+      );
+    }
+
+    return { sent: result.successCount, failed: result.failureCount };
   } catch (err) {
     logger.error('Push send failed', err);
-    return { sent: 0, failed: tokens.length, skipped: false };
+    return { sent: 0, failed: tokens.length };
   }
+}
+
+/**
+ * Pick the language, and insist on a string.
+ *
+ * Accepts either a plain string or the {ar, en} shape every notification in
+ * this system is written in. Anything else would reach Firebase as an object
+ * in a field that takes text, which it rejects outright — so it is caught
+ * here, where the log can name the caller, rather than three layers away as
+ * an invalid-argument against a token that did nothing wrong.
+ */
+export function absoluteLink(link) {
+  const path = link && String(link).startsWith('/') ? link : '/';
+  if (link && /^https:\/\//i.test(link)) return link;
+
+  // The first https origin allowed to call this API is the site itself.
+  const origin = env.corsOrigins.find((o) => o.startsWith('https://'));
+  if (!origin) return undefined; // development: let FCM fall back to the SW
+  return `${origin.replace(/\/+$/, '')}${path}`;
+}
+
+export function localize(value, locale = 'ar') {
+  if (typeof value === 'string') return value;
+  if (value && typeof value === 'object') {
+    const picked = value[locale] ?? value.ar ?? value.en;
+    if (typeof picked === 'string') return picked;
+  }
+  logger.error(`Push: notification text is not a string (${typeof value}), sending empty`);
+  return '';
 }
 
 /**
  * Mark tokens Firebase has told us are gone.
  *
- * Only for the two errors that mean the token will never work again — the
- * app was uninstalled, or the registration was replaced. Every other failure
- * is treated as temporary: a timeout or a quota error retires nothing, or a
- * bad afternoon at Google would silently unsubscribe the whole sales team.
+ * Only the two errors that mean the token will never work again — the app
+ * was uninstalled, or the registration was replaced. Every other failure is
+ * treated as temporary: a timeout or a quota error retires nothing, or a bad
+ * afternoon at Google would silently unsubscribe the whole sales team.
+ *
+ * invalid-argument used to be on this list and must never go back on it. It
+ * is what Firebase answers when *our* message is malformed, and retiring the
+ * token for it meant one bad payload permanently unsubscribed every phone it
+ * was sent to — the registration looked fine to its owner, and nothing was
+ * ever delivered to it again.
  */
 async function retireDeadTokens(responses, tokens) {
   const dead = [];
@@ -218,8 +309,7 @@ async function retireDeadTokens(responses, tokens) {
     const code = res.error?.code ?? '';
     if (
       code === 'messaging/registration-token-not-registered' ||
-      code === 'messaging/invalid-registration-token' ||
-      code === 'messaging/invalid-argument'
+      code === 'messaging/invalid-registration-token'
     ) {
       dead.push({ token: tokens[i], reason: code });
     }
@@ -233,6 +323,34 @@ async function retireDeadTokens(responses, tokens) {
     ),
   );
   logger.info(`Retired ${dead.length} dead push token(s)`);
+}
+
+/**
+ * Put back the devices our own bad message struck off.
+ *
+ * invalid-argument was once treated as "this token is dead", so a malformed
+ * notification permanently unsubscribed every phone it was sent to. Those
+ * registrations are perfectly good — nothing about the device changed — and
+ * their owners have no way of knowing they were dropped, because the
+ * notification screen on their phone still says notifications are allowed.
+ *
+ * Runs at boot. Idempotent: once there are no such rows it does nothing, and
+ * it will never touch a token Firebase actually rejected as unregistered.
+ */
+export async function revivePushTokensRetiredByBug() {
+  try {
+    const result = await Device.updateMany(
+      { failedAt: { $ne: null }, failureReason: 'messaging/invalid-argument' },
+      { $set: { failedAt: null, failureReason: null } },
+    );
+    if (result.modifiedCount > 0) {
+      logger.info(`Push: restored ${result.modifiedCount} device(s) retired by a malformed message`);
+    }
+    return result.modifiedCount;
+  } catch (err) {
+    logger.error('Push: could not restore retired devices', err);
+    return 0;
+  }
 }
 
 /** How many people have a working device — the number the admin screen needs. */

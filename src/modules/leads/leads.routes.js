@@ -32,8 +32,7 @@ const objectId = z.string().regex(/^[0-9a-fA-F]{24}$/, 'Invalid id');
 async function loadLead(req) {
   const lead = await Lead.findById(req.params.id)
     .populate('assignedTo', 'name email phone')
-    .populate('branch', 'code name')
-    .populate('course', 'code name price currency');
+    .populate('branch', 'code name');
 
   if (!lead) throw notFound('Lead not found');
   if (!canAccessLead(req.user, lead)) throw forbidden('You do not have access to this lead');
@@ -62,7 +61,7 @@ const listQuerySchema = z.object({
   status: z.union([z.enum(LEAD_STATUS_VALUES), z.array(z.enum(LEAD_STATUS_VALUES))]).optional(),
   source: z.enum(LEAD_SOURCE_VALUES).optional(),
   branch: objectId.optional(),
-  course: objectId.optional(),
+  courseRaw: z.string().trim().max(160).optional(),
   assignedTo: z.union([objectId, z.literal('unassigned'), z.literal('me')]).optional(),
   search: z.string().trim().max(120).optional(),
   from: z.coerce.date().optional(),
@@ -89,12 +88,27 @@ const SORTS = {
  * scope. Shared with the export route so a filtered screen and the file it
  * produces can never disagree about what the filter meant.
  */
+
+/**
+ * Make a user-supplied string safe to put inside a $regex.
+ *
+ * A search box is a regex engine otherwise: someone typing "c++" gets a
+ * syntax error back, and "(a+)+$" against a large collection is a denial of
+ * service rather than a search.
+ */
+function escapeRegex(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 function buildLeadFilter(req, p) {
   const filter = { ...leadScopeFilter(req.user), isDuplicate: false };
 
   if (p.status) filter.status = Array.isArray(p.status) ? { $in: p.status } : p.status;
   if (p.source) filter.source = p.source;
-  if (p.course) filter.course = p.course;
+  // A course is a name now, not a row, so this is a match on the text the ad
+  // asked for — anchored and case-insensitive, which is what makes the
+  // dashboard's course tiles clickable through to the leads behind them.
+  if (p.courseRaw) filter.courseRaw = { $regex: `^${escapeRegex(p.courseRaw)}$`, $options: 'i' };
 
   // Admins may narrow to a branch; everyone else is already narrowed by scope.
   if (p.branch && req.user.role === ROLES.ADMIN) filter.branch = p.branch;
@@ -132,10 +146,10 @@ function buildLeadFilter(req, p) {
 
   if (p.search) {
     filter.$or = [
-      { fullName: { $regex: p.search, $options: 'i' } },
-      { phone: { $regex: p.search.replace(/\D/g, ''), $options: 'i' } },
-      { email: { $regex: p.search, $options: 'i' } },
-      { courseRaw: { $regex: p.search, $options: 'i' } },
+      { fullName: { $regex: escapeRegex(p.search), $options: 'i' } },
+      { phone: { $regex: escapeRegex(p.search.replace(/\D/g, '')), $options: 'i' } },
+      { email: { $regex: escapeRegex(p.search), $options: 'i' } },
+      { courseRaw: { $regex: escapeRegex(p.search), $options: 'i' } },
     ];
   }
 
@@ -153,7 +167,6 @@ router.get(
       Lead.find(filter)
         .populate('assignedTo', 'name email')
         .populate('branch', 'code name')
-        .populate('course', 'code name')
         .sort(SORTS[p.sort])
         .skip((p.page - 1) * p.limit)
         .limit(p.limit),
@@ -192,11 +205,9 @@ router.get(
 
     const [dueFollowUps, untouched] = await Promise.all([
       Lead.find({ ...base, nextFollowUpAt: { $ne: null, $lte: new Date() } })
-        .populate('course', 'code name')
         .sort({ nextFollowUpAt: 1 })
         .limit(50),
       Lead.find({ ...base, contactAttempts: 0 })
-        .populate('course', 'code name')
         .sort({ createdAt: 1 })
         .limit(50),
     ]);
@@ -293,8 +304,7 @@ const createSchema = z.object({
   phone: z.string().trim().min(6),
   email: z.string().email().optional().or(z.literal('')),
   branch: objectId.optional(),
-  course: objectId.optional(),
-  courseRaw: z.string().trim().optional(),
+  courseRaw: z.string().trim().max(160).optional(),
   source: z.enum(LEAD_SOURCE_VALUES).default(LEAD_SOURCE.MANUAL),
   tags: z.array(z.string().trim()).default([]),
   note: z.string().trim().max(2000).optional(),
@@ -343,8 +353,7 @@ const updateSchema = z.object({
   fullName: z.string().trim().min(2).max(160).optional(),
   phone: z.string().trim().min(6).optional(),
   email: z.string().email().optional().or(z.literal('')),
-  course: objectId.nullable().optional(),
-  courseRaw: z.string().trim().optional(),
+  courseRaw: z.string().trim().max(160).optional(),
   branch: objectId.optional(),
   tags: z.array(z.string().trim()).optional(),
   dealValue: z.coerce.number().min(0).optional(),

@@ -147,7 +147,16 @@ const run = async () => {
     const { lead } = await findLead(t, leadgenId);
     check('the lead exists', Boolean(lead), 'no lead was created');
     check('it landed in Ajman', lead?.branch?.code === 'ajman', lead?.branch?.code);
-    check('it was assigned to an agent', Boolean(lead?.assignedTo), 'still unassigned');
+    // Distribution stands down between 01:00 and 07:00 Dubai time, so
+    // overnight the lead correctly waits in the unassigned queue.
+    const { isQuietHours } = await import('../src/utils/businessHours.js');
+    check(
+      isQuietHours()
+        ? 'it waits in the queue during the overnight pause'
+        : 'it was assigned to an agent',
+      isQuietHours() ? !lead?.assignedTo : Boolean(lead?.assignedTo),
+      isQuietHours() ? 'it was handed out during the pause' : 'still unassigned',
+    );
     check('it is not flagged', !lead?.dataIssue, lead?.dataIssue);
   }
 

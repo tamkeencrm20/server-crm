@@ -63,9 +63,14 @@ const leadSchema = new mongoose.Schema(
     countryRaw: { type: String, trim: true },
 
     // --- Interest -----------------------------------------------------
-    course: { type: mongoose.Schema.Types.ObjectId, ref: 'Course', index: true },
-    // Free text kept alongside the reference: Meta sends whatever the form
-    // field said, which may not match a Course we know about yet.
+    /**
+     * The course as the ad asked for it, in the customer's own words.
+     *
+     * This is the only record of what the person wanted. There is no course
+     * catalogue to point at: the centre's programmes change every term and the
+     * name on the ad creative is the name that matters, so it is stored as
+     * text and the dashboard groups by it.
+     */
     courseRaw: { type: String, trim: true },
     branch: { type: mongoose.Schema.Types.ObjectId, ref: 'Branch', index: true },
     branchRaw: { type: String, trim: true },

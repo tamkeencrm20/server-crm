@@ -1,4 +1,4 @@
-const API = 'http://localhost:5000/api';
+const API = (process.env.API_URL ?? 'http://localhost:5000') + '/api';
 const PW = 'Tamkeen@2026';
 let pass = 0, fail = 0;
 
@@ -46,44 +46,84 @@ ok('two branches seeded', branches.json.data.length === 2);
 const ajman = branches.json.data.find((b) => b.code === 'ajman');
 const dubai = branches.json.data.find((b) => b.code === 'dubai');
 
-const courses = await call('/courses', { token: admin.accessToken });
-ok('six courses seeded', courses.json.data.length === 6, `got ${courses.json.data.length}`);
+// No course catalogue any more: a lead's course is the text the ad asked for.
+const coursesGone = await call('/courses', { token: admin.accessToken });
+ok('the course catalogue is gone', coursesGone.status === 404, `got ${coursesGone.status}`);
 
 console.log('\n=== 3. Round-robin distribution (the 2-2-2 rule) ===');
 // Ajman has exactly 3 agents. Nine leads should land 3 / 3 / 3.
 const names = ['Mohammed A', 'Noura B', 'Saeed C', 'Hind D', 'Tariq E', 'Reem F', 'Jassim G', 'Maha H', 'Bilal I'];
 const created = [];
 for (let i = 0; i < names.length; i++) {
-  const r = await call('/meta/simulate-lead', {
+  const r = await call('/leads', {
     method: 'POST',
     token: admin.accessToken,
-    body: { fullName: names[i], phone: `05012345${String(i).padStart(2, '0')}`, branch: 'عجمان', course: 'KPI', platform: i % 2 ? 'ig' : 'fb' },
+    body: {
+      fullName: names[i],
+      phone: `05012345${String(i).padStart(2, '0')}`,
+      branch: ajman._id,
+      source: i % 2 ? 'meta_instagram' : 'meta_facebook',
+      courseRaw: 'مؤشرات قياس الأداء KPI',
+    },
   });
-  if (r.status !== 201) { console.log('   simulate failed:', r.status, JSON.stringify(r.json)); break; }
+  if (r.status !== 201) { console.log('   create failed:', r.status, JSON.stringify(r.json)); break; }
   created.push(r.json.data);
 }
-ok('nine simulated Meta leads created', created.length === 9, `got ${created.length}`);
-ok('every lead got an owner', created.every((c) => c.assignedTo), JSON.stringify(created.map(c=>c.assignedTo)));
+ok('nine Meta leads created', created.length === 9, `got ${created.length}`);
+ok('the course name from the ad is kept',
+  created.every((c) => c.courseRaw === 'مؤشرات قياس الأداء KPI'),
+  JSON.stringify(created.map((c) => c.courseRaw).slice(0, 3)));
+
+// Distribution stands down between 01:00 and 07:00 Dubai time, so overnight
+// the right answer is nine leads waiting in the queue rather than nine owners.
+const { isQuietHours } = await import('../src/utils/businessHours.js');
+const quiet = isQuietHours();
+
+let owners = created.map((c) => c.assignedTo);
+
+if (quiet) {
+  ok('during the overnight pause nothing is handed out',
+    created.every((c) => !c.assignedTo), JSON.stringify(owners));
+
+  // Then run the morning's sweep by hand, so the rest of the suite has a
+  // distributed pipeline to check whatever time it is run.
+  const mongoose = (await import('mongoose')).default;
+  const { distributeUnassigned } = await import('../src/services/distribution.service.js');
+  await mongoose.connect(process.env.MONGO_URI ?? 'mongodb://127.0.0.1:27017/tamkeen_crm');
+  const sweep = await distributeUnassigned({}, 200, { now: new Date('2026-03-02T09:00:00Z') });
+  await mongoose.disconnect();
+  console.log(`   (overnight: swept ${sweep.assigned}/${sweep.total} by hand)`);
+
+  const after = await call('/leads?limit=100', { token: admin.accessToken });
+  const byId = new Map((after.json.data ?? []).map((l) => [String(l._id), l]));
+  owners = created.map((c) => byId.get(String(c._id))?.assignedTo?._id ?? byId.get(String(c._id))?.assignedTo);
+}
+
+ok('every lead got an owner', owners.every(Boolean), JSON.stringify(owners));
 
 const tally = {};
-created.forEach((c) => { tally[c.assignedTo] = (tally[c.assignedTo] ?? 0) + 1; });
+owners.filter(Boolean).forEach((o) => { tally[String(o)] = (tally[String(o)] ?? 0) + 1; });
 console.log('   distribution:', JSON.stringify(tally));
 const counts = Object.values(tally).sort();
-ok('spread evenly 3/3/3 across the three Ajman agents', counts.length === 3 && counts.every((n) => n === 3), JSON.stringify(counts));
-console.log('   reason sample:', created[0].reason);
+ok('spread evenly 3/3/3 across the three Ajman agents',
+  counts.length === 3 && counts.every((n) => n === 3), JSON.stringify(counts));
 
 console.log('\n=== 4. Duplicate protection ===');
-const dup = await call('/meta/simulate-lead', {
+// Manual entry refuses a duplicate outright rather than merging it quietly,
+// so the agent is told who already has the person.
+const dup = await call('/leads', {
   method: 'POST', token: admin.accessToken,
-  body: { fullName: 'Mohammed A again', phone: '0501234500', branch: 'عجمان', course: 'KPI' },
+  body: { fullName: 'Mohammed A again', phone: '0501234500', branch: ajman._id, source: 'phone' },
 });
-ok('same phone is recognised as a duplicate', dup.json.data?.duplicate === true, JSON.stringify(dup.json));
+ok('same phone is recognised as a duplicate',
+  dup.status === 409 && dup.json?.error?.code === 'DUPLICATE_LEAD', JSON.stringify(dup.json));
 
-const dupIntl = await call('/meta/simulate-lead', {
+const dupIntl = await call('/leads', {
   method: 'POST', token: admin.accessToken,
-  body: { fullName: 'Mohammed A intl', phone: '+971 50 123 4500', branch: 'عجمان' },
+  body: { fullName: 'Mohammed A intl', phone: '+971 50 123 4500', branch: ajman._id, source: 'phone' },
 });
-ok('same number in international format is also caught', dupIntl.json.data?.duplicate === true);
+ok('same number in international format is also caught',
+  dupIntl.status === 409, `status ${dupIntl.status}`);
 
 console.log('\n=== 5. Role scoping ===');
 const adminLeads = await call('/leads?limit=100', { token: admin.accessToken });
@@ -150,21 +190,40 @@ ok('agent cannot read the distribution audit', agentAudit.status === 403, `got $
 
 console.log('\n=== 9. Availability gate ===');
 await call('/users/me/availability', { method: 'PATCH', token: agentAhmed.accessToken, body: { isAvailable: false } });
-const afterOff = [];
+const offshiftIds = [];
 for (let i = 0; i < 4; i++) {
-  const r = await call('/meta/simulate-lead', { method: 'POST', token: admin.accessToken, body: { fullName: `Offshift ${i}`, phone: `05099887${String(i).padStart(2, '0')}`, branch: 'عجمان' } });
-  afterOff.push(r.json.data?.assignedTo);
+  const r = await call('/leads', {
+    method: 'POST',
+    token: admin.accessToken,
+    body: { fullName: `Offshift ${i}`, phone: `05099887${String(i).padStart(2, '0')}`, branch: ajman._id, source: 'phone' },
+  });
+  if (r.json.data?._id) offshiftIds.push(String(r.json.data._id));
 }
+
+if (quiet) {
+  const mongoose = (await import('mongoose')).default;
+  const { distributeUnassigned } = await import('../src/services/distribution.service.js');
+  await mongoose.connect(process.env.MONGO_URI ?? 'mongodb://127.0.0.1:27017/tamkeen_crm');
+  await distributeUnassigned({}, 200, { now: new Date('2026-03-02T09:00:00Z') });
+  await mongoose.disconnect();
+}
+
+const offshiftLeads = await call('/leads?limit=100', { token: admin.accessToken });
+const offshiftById = new Map((offshiftLeads.json.data ?? []).map((l) => [String(l._id), l]));
+const afterOff = offshiftIds.map((id) => offshiftById.get(id)?.assignedTo?.name ?? null);
 console.log('   went to:', JSON.stringify(afterOff));
 ok('an unavailable agent receives nothing', !afterOff.includes('Ahmed Mansour'), JSON.stringify(afterOff));
-ok('the two remaining agents split them', new Set(afterOff).size === 2);
+ok('the two remaining agents split them', new Set(afterOff.filter(Boolean)).size === 2, JSON.stringify(afterOff));
 await call('/users/me/availability', { method: 'PATCH', token: agentAhmed.accessToken, body: { isAvailable: true } });
 
 console.log('\n=== 10. Dashboard KPIs ===');
 const ov = await call('/dashboard/overview', { token: admin.accessToken });
 const o = ov.json.data.overview;
-console.log(`   total=${o.totalLeads} enrolled=${o.enrolled} conversion=${o.conversionRate}% revenue=${o.revenue} response=${o.responseRate}% avg=${o.avgResponseMinutes}min`);
+console.log(`   total=${o.totalLeads} enrolled=${o.enrolled} revenue=${o.revenue} response=${o.responseRate}% avg=${o.avgResponseMinutes}min`);
+// 9 from the round-robin section + 4 from the availability gate. The
+// conversion-rate headline was dropped from this payload by request.
 ok('overview returns real numbers', o.totalLeads === 13 && o.enrolled === 1, `total=${o.totalLeads} enrolled=${o.enrolled}`);
+ok('the conversion-rate headline is gone', o.conversionRate === undefined, String(o.conversionRate));
 ok('revenue attributed from the enrolment', o.revenue === 3500, `got ${o.revenue}`);
 ok('trend has one point per day', ov.json.data.trend.length === 30, `got ${ov.json.data.trend.length}`);
 

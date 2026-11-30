@@ -1,8 +1,11 @@
 /**
- * Seeds a working Tamkeen CRM: the two live branches, a realistic course list
- * taken from tamkeentraining.com, and one admin / two team leaders / two
- * media buyers / five
- * agents so round-robin distribution can be exercised straight away.
+ * Seeds a working Tamkeen CRM: the two live branches, and one admin / two
+ * team leaders / two media buyers / five agents so round-robin distribution
+ * can be exercised straight away.
+ *
+ * There is no course catalogue to seed. A lead's course is the text the ad
+ * asked for (Lead.courseRaw), so the demo leads below carry course names the
+ * centre actually advertises rather than references to seeded rows.
  *
  *   npm run seed          add anything missing, leave existing data alone
  *   npm run seed:reset    wipe the collections first
@@ -12,7 +15,6 @@ import env from '../src/config/env.js';
 import logger from '../src/utils/logger.js';
 import { connectDatabase, disconnectDatabase } from '../src/config/db.js';
 import Branch from '../src/models/Branch.js';
-import Course from '../src/models/Course.js';
 import User from '../src/models/User.js';
 import Lead from '../src/models/Lead.js';
 import Activity from '../src/models/Activity.js';
@@ -82,7 +84,6 @@ async function reset() {
     DistributionCursor.deleteMany({}),
     RefreshToken.deleteMany({}),
     User.deleteMany({}),
-    Course.deleteMany({}),
     Branch.deleteMany({}),
   ]);
 }
@@ -100,19 +101,6 @@ async function seedBranches() {
   }
   logger.info(`Branches ready: ${[...byCode.keys()].join(', ')}`);
   return byCode;
-}
-
-async function seedCourses(branchesByCode) {
-  const all = [...branchesByCode.values()].map((b) => b._id);
-  for (const data of COURSES) {
-    // eslint-disable-next-line no-await-in-loop
-    await Course.findOneAndUpdate(
-      { code: data.code },
-      { $setOnInsert: { ...data, branches: all } },
-      { upsert: true, setDefaultsOnInsert: true },
-    );
-  }
-  logger.info(`Courses ready: ${COURSES.length}`);
 }
 
 async function seedUsers(branchesByCode) {
@@ -152,7 +140,6 @@ async function main() {
   if (RESET) await reset();
 
   const branches = await seedBranches();
-  await seedCourses(branches);
   const team = await seedUsers(branches);
 
   const fresh = team.filter((t) => t.status === 'created');

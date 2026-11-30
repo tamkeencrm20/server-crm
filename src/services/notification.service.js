@@ -114,3 +114,104 @@ export function notifyLeadEnrolled(recipientIds, lead, agentName) {
     link: `/leads/${lead._id}`,
   });
 }
+
+/**
+ * A lead arrived in the branch — for the people who are not going to call it.
+ *
+ * Phrased as information rather than a task: the agent got "assigned to
+ * you", these people get "arrived". Making both read like an instruction is
+ * how a manager ends up with sixty unactionable alerts a day.
+ */
+export function notifyLeadArrived(recipientIds, lead, agentName) {
+  return notifyMany(recipientIds, {
+    type: NOTIFICATION_TYPE.LEAD_ASSIGNED,
+    title: { ar: 'عميل جديد في الفرع', en: 'A new lead in the branch' },
+    body: {
+      ar: `${lead.fullName} — ${lead.courseRaw || 'استفسار عام'}` +
+        (agentName ? ` · إلى ${agentName}` : ' · غير موزَّع'),
+      en: `${lead.fullName} — ${lead.courseRaw || 'General enquiry'}` +
+        (agentName ? ` · to ${agentName}` : ' · unassigned'),
+    },
+    lead: lead._id,
+    link: `/leads/${lead._id}`,
+  });
+}
+
+/** A lead's status moved, for everyone other than whoever moved it. */
+export function notifyStatusChanged(recipientIds, lead, { from, to, actorName }) {
+  return notifyMany(recipientIds, {
+    type: NOTIFICATION_TYPE.SYSTEM,
+    title: { ar: 'تغيّرت حالة عميل', en: 'A lead changed status' },
+    body: {
+      ar: `${lead.fullName}: ${from} ← ${to}${actorName ? ` · ${actorName}` : ''}`,
+      en: `${lead.fullName}: ${from} → ${to}${actorName ? ` · ${actorName}` : ''}`,
+    },
+    lead: lead._id,
+    link: `/leads/${lead._id}`,
+  });
+}
+
+/**
+ * A lead was taken from one agent and given to another for not responding.
+ *
+ * Two different messages on purpose. The agent who lost it needs to know why
+ * — silence here reads as the system losing their work. The one who gained
+ * it needs to know it is now theirs and the clock is running again.
+ */
+export function notifyLeadReassigned({ fromAgentId, toAgentId, lead, minutes }) {
+  const out = [];
+
+  if (fromAgentId) {
+    out.push(
+      notify({
+        user: fromAgentId,
+        type: NOTIFICATION_TYPE.SYSTEM,
+        title: { ar: 'سُحب عميل منك', en: 'A lead was moved on' },
+        body: {
+          ar: `${lead.fullName} — لم تُحدَّث حالته خلال ${minutes} دقيقة`,
+          en: `${lead.fullName} — no update within ${minutes} minutes`,
+        },
+        lead: lead._id,
+        link: `/leads/${lead._id}`,
+      }),
+    );
+  }
+
+  if (toAgentId) {
+    out.push(
+      notify({
+        user: toAgentId,
+        type: NOTIFICATION_TYPE.LEAD_ASSIGNED,
+        title: { ar: 'عميل محوَّل إليك — عاجل', en: 'A lead moved to you — urgent' },
+        body: {
+          ar: `${lead.fullName} — ينتظر منذ ${minutes} دقيقة`,
+          en: `${lead.fullName} — waiting ${minutes} minutes already`,
+        },
+        lead: lead._id,
+        link: `/leads/${lead._id}`,
+      }),
+    );
+  }
+
+  return Promise.all(out);
+}
+
+/**
+ * A lead three agents have left untouched, now back in the unassigned queue.
+ *
+ * This is the one alert in the set that is not about a person's workload but
+ * about the lead itself. By the time it fires, the automation has done
+ * everything it can and is handing the problem to a human on purpose.
+ */
+export function notifyLeadUnhandled(recipientIds, lead, attempts) {
+  return notifyMany(recipientIds, {
+    type: NOTIFICATION_TYPE.SYSTEM,
+    title: { ar: 'عميل لم يتعامل معه أحد', en: 'A lead nobody handled' },
+    body: {
+      ar: `${lead.fullName} — مرّ على ${attempts} من المستشارين دون أي تحديث، وأُعيد إلى قائمة غير الموزَّعين`,
+      en: `${lead.fullName} — passed ${attempts} agents with no update and is back in the unassigned queue`,
+    },
+    lead: lead._id,
+    link: `/leads/${lead._id}`,
+  });
+}

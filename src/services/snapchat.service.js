@@ -107,7 +107,6 @@ export async function mapLeadToDraft(lead = {}, envelope = {}) {
     email: identity.email,
     courseRaw: identity.courseRaw,
     branchRaw: identity.branchRaw,
-    course: identity.course,
     branch: identity.branch,
     source: LEAD_SOURCE.SNAPCHAT,
     meta: {

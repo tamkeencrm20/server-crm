@@ -59,6 +59,27 @@ export const TERMINAL_STATUSES = Object.freeze([
 export const WON_STATUSES = Object.freeze([LEAD_STATUS.ENROLLED]);
 
 /**
+ * Statuses that mean the person wants the course.
+ *
+ * Enrolment is included: someone who paid was interested, and leaving them out
+ * would make a campaign's interest rate fall as it succeeded.
+ */
+export const INTERESTED_STATUSES = Object.freeze([
+  LEAD_STATUS.INTERESTED,
+  LEAD_STATUS.FOLLOW_UP,
+  LEAD_STATUS.ENROLLED,
+]);
+
+/**
+ * Statuses that mean the opportunity is gone.
+ *
+ * "No response" is not here. It is a statement about the phone, not about the
+ * person, and a campaign judged on it would be penalised for the sales team's
+ * calling hours.
+ */
+export const LOST_STATUSES = Object.freeze([LEAD_STATUS.NOT_INTERESTED, LEAD_STATUS.CLOSED]);
+
+/**
  * Allowed pipeline transitions. A lead may always stay where it is.
  * Kept deliberately permissive for sales reality (a "not interested" lead
  * can call back), but blocks nonsense like new -> enrolled without contact.
@@ -199,3 +220,32 @@ export const META_AUTH_ERROR_CODE = 190;
 
 /** How many times the retry job will re-attempt one failed event. */
 export const WEBHOOK_MAX_ATTEMPTS = 8;
+
+/**
+ * Distribution is paused overnight, in branch-local time.
+ *
+ * Nobody is on shift between 1am and 7am, so a lead handed out at 3am sits
+ * with an agent who is asleep while the reassignment clock runs against
+ * them — they lose it before their shift starts, and the customer waits the
+ * whole night either way. Leads that arrive in this window stay in the
+ * unassigned queue and go out together at 7, to someone awake.
+ */
+export const DISTRIBUTION_QUIET_HOURS = Object.freeze({ startHour: 1, endHour: 7 });
+
+/**
+ * How long an agent has to act on a lead before it moves on.
+ *
+ * "Acting" means changing its status or logging a contact — opening the
+ * record is not enough, or the clock would be stopped by curiosity.
+ */
+export const LEAD_RESPONSE_MINUTES = 10;
+
+/**
+ * How many times one lead may be passed on before it stops rotating.
+ *
+ * Without a ceiling a lead nobody answers circles the branch all night,
+ * waking every agent in turn and arriving nowhere. After this many it waits
+ * in the unassigned queue and the team leader is told, which is a person
+ * deciding rather than a loop continuing.
+ */
+export const MAX_REASSIGNMENTS = 3;

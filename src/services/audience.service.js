@@ -1,0 +1,83 @@
+import User from '../models/User.js';
+import { ROLES } from '../config/constants.js';
+
+/**
+ * Who hears about what.
+ *
+ * Every event used to work out its own recipients inline, which is how a
+ * system ends up notifying leaders about enrolments and nobody about the
+ * lead that arrived an hour ago and was never touched. The rules live here
+ * instead, in one readable place, so "who gets told when a lead arrives" has
+ * a single answer that can be changed once.
+ *
+ * Scope follows the same rule as everywhere else in the CRM: an admin sees
+ * every branch, everyone else sees their own. A Dubai team leader is not
+ * told about an Ajman lead.
+ */
+
+/** Ids only — these feed straight into notifyMany and the push sender. */
+async function idsOf(filter) {
+  const users = await User.find({ ...filter, isActive: true }).select('_id').lean();
+  return users.map((u) => u._id);
+}
+
+/**
+ * The people who should know a lead arrived, besides the agent it went to.
+ *
+ * Managers and media buyers both asked for this, for different reasons: a
+ * manager watches that the branch is keeping up, and a media buyer watches
+ * whether the money spent this morning is producing anything. Neither of
+ * them is going to call the customer, so the agent stays the primary and
+ * these are copied in.
+ *
+ * @param {object} lead
+ * @param {string} [excludeId] the agent already notified directly
+ */
+export async function leadWatchers(lead, excludeId) {
+  const branch = lead.branch?._id ?? lead.branch;
+
+  const ids = await idsOf({
+    $or: [
+      // Admins see every branch, so they are not filtered by one.
+      { role: ROLES.ADMIN },
+      { role: ROLES.TEAM_LEADER, branch },
+      { role: ROLES.MEDIA_BUYER, branch },
+    ],
+  });
+
+  return excludeId ? ids.filter((id) => String(id) !== String(excludeId)) : ids;
+}
+
+/**
+ * Who hears that a lead's status moved.
+ *
+ * Narrower than arrival on purpose. A branch can move a hundred leads
+ * through "contacted" in a morning, and notifying the manager on each one
+ * trains them to ignore the badge entirely — at which point the alerts that
+ * matter are lost with the rest. Only the owning agent and their team leader
+ * are told, and only the leader for changes someone else made.
+ *
+ * @param {object} lead
+ * @param {string} actorId whoever made the change
+ */
+export async function statusWatchers(lead, actorId) {
+  const branch = lead.branch?._id ?? lead.branch;
+  const owner = lead.assignedTo?._id ?? lead.assignedTo;
+
+  const leaders = await idsOf({ role: ROLES.TEAM_LEADER, branch });
+
+  const recipients = [...leaders];
+  // The owner hears about a change they did not make themselves — a leader
+  // reassigning or a manager correcting a status behind their back.
+  if (owner) recipients.push(owner);
+
+  return recipients.filter((id) => String(id) !== String(actorId));
+}
+
+/** Admins and the branch's team leaders: the escalation audience. */
+export async function escalationWatchers(lead) {
+  const branch = lead.branch?._id ?? lead.branch;
+  return idsOf({
+    $or: [{ role: ROLES.ADMIN }, { role: ROLES.TEAM_LEADER, branch }],
+  });
+}

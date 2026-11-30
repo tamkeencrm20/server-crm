@@ -10,6 +10,11 @@
  * Runs against the live API rather than the database directly, so every lead
  * travels the same intake path a real one does — distribution, audit rows,
  * activity timeline and all.
+ *
+ * Leads are entered through POST /leads with the network as the source. The
+ * synthetic-delivery endpoints these used to go through were the "test lead"
+ * feature, which has been removed, so a demo lead carries no campaign name:
+ * campaign analytics are fed by real deliveries from the ad networks.
  */
 import { spawnSync } from 'node:child_process';
 import env from '../src/config/env.js';
@@ -45,9 +50,20 @@ const AR_NAMES = [
   'سلمى العامري', 'ماجد البدواوي', 'أمل الجنيبي', 'فيصل الطنيجي', 'دانة الشامسي',
 ];
 
-const COURSES = ['KPI', 'PMP', 'HR', 'OSH', 'ENTR', 'HOSPQ'];
+// Course names as the ads actually word them: there is no catalogue to join
+// against, so these are the strings the dashboard will group by.
+const COURSES = [
+  'مؤشرات قياس الأداء KPI',
+  'إدارة المشاريع الاحترافية PMP',
+  'إدارة الموارد البشرية',
+  'الصحة والسلامة المهنية',
+  'ريادة الأعمال والابتكار',
+  'جودة إدارة المستشفيات',
+];
 const CAMPAIGNS = {
   meta: ['حملة مؤشرات الأداء', 'حملة إدارة المشاريع'],
+  meta_facebook: ['حملة مؤشرات الأداء', 'حملة إدارة المشاريع'],
+  meta_instagram: ['إنستغرام — إدارة المشاريع', 'إنستغرام — الموارد البشرية'],
   tiktok: ['تيك توك — الموارد البشرية', 'تيك توك — ريادة الأعمال'],
   snapchat: ['سناب — السلامة المهنية', 'سناب — جودة المستشفيات'],
 };
@@ -74,28 +90,25 @@ async function main() {
   const created = [];
   let i = 0;
 
-  for (const [network, branchName, token] of [
-    ['meta', 'عجمان', buyerAjman],
-    ['tiktok', 'عجمان', buyerAjman],
-    ['snapchat', 'عجمان', buyerAjman],
-    ['meta', 'دبي', buyerDubai],
-    ['tiktok', 'دبي', buyerDubai],
+  for (const [network, branch, token] of [
+    ['meta_facebook', ajman, buyerAjman],
+    ['tiktok', ajman, buyerAjman],
+    ['snapchat', ajman, buyerAjman],
+    ['meta_instagram', dubai, buyerDubai],
+    ['tiktok', dubai, buyerDubai],
   ]) {
     for (let n = 0; n < 4; n += 1) {
-      const path = network === 'meta' ? '/meta/simulate-lead' : `/${network}/simulate-lead`;
       const body = {
         fullName: pick(AR_NAMES, i),
         phone: nextPhone(),
         email: `lead${i}@example.com`,
-        branch: branchName,
-        course: pick(COURSES, i),
-        ...(network === 'meta'
-          ? { platform: n % 2 ? 'ig' : 'fb' }
-          : { campaignName: pick(CAMPAIGNS[network], n) }),
+        branch: branch._id,
+        source: network,
+        courseRaw: pick(COURSES, i),
+        note: `حملة: ${pick(CAMPAIGNS[network] ?? CAMPAIGNS.meta, n)}`,
       };
-      // Meta's simulator is admin-gated by history; the other two accept the buyer.
-      const res = await call(network === 'meta' ? admin.accessToken : token.accessToken, 'POST', path, body);
-      created.push({ id: res.data.leadId, network, branch: branchName });
+      const res = await call(token.accessToken, 'POST', '/leads', body);
+      created.push({ id: res.data._id ?? res.data.lead?._id, network, branch: branch.code });
       i += 1;
     }
   }

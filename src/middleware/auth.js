@@ -69,3 +69,14 @@ export const requireBranchInsight = requireMinRole(ROLES.MEDIA_BUYER);
 
 /** Ad-platform configuration: the media buyer's own domain, plus admins. */
 export const requireMediaBuyer = requireRole(ROLES.MEDIA_BUYER, ROLES.ADMIN);
+
+/**
+ * Staffing the branch: who may open the user directory's controls at all.
+ *
+ * Listed by name rather than by rank, because the media buyer belongs here by
+ * the centre's decision and not by seniority — they sit below a team leader in
+ * ROLE_RANK yet the administration has handed them the hiring of the sales
+ * team. What each of these three may actually do is decided per target in
+ * users.routes.js; this only keeps agents out of the directory's write paths.
+ */
+export const requireTeamManager = requireRole(ROLES.ADMIN, ROLES.TEAM_LEADER, ROLES.MEDIA_BUYER);

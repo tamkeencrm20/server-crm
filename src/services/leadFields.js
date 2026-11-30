@@ -9,7 +9,6 @@
  * another asking `course` both land in the same field with no configuration.
  */
 import Branch from '../models/Branch.js';
-import Course from '../models/Course.js';
 import { toWesternDigits } from '../utils/phone.js';
 
 /**
@@ -80,21 +79,23 @@ export const FIELD_ALIASES = Object.freeze({
 
 const ASCII_ONLY = /^[\x20-\x7e]+$/;
 
-/** Pre-compiled matchers, built once rather than per lead. */
+/** Compile one alias list into exact keys and partial-match tests. */
+function buildMatchers(aliases) {
+  return aliases.map((raw) => {
+    const alias = normalizeKey(raw);
+    return {
+      alias,
+      test: ASCII_ONLY.test(alias)
+        ? (key) => new RegExp(`\\b${alias.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`).test(key)
+        : (key) => key.includes(alias),
+    };
+  });
+}
+
+/** Pre-compiled matchers for the known fields, built once rather than per lead. */
 const ALIAS_MATCHERS = Object.freeze(
   Object.fromEntries(
-    Object.entries(FIELD_ALIASES).map(([field, aliases]) => [
-      field,
-      aliases.map((raw) => {
-        const alias = normalizeKey(raw);
-        return {
-          alias,
-          test: ASCII_ONLY.test(alias)
-            ? (key) => new RegExp(`\\b${alias.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`).test(key)
-            : (key) => key.includes(alias),
-        };
-      }),
-    ]),
+    Object.entries(FIELD_ALIASES).map(([field, aliases]) => [field, buildMatchers(aliases)]),
   ),
 );
 
@@ -198,7 +199,29 @@ export function labelledAnswers(answers) {
 export function readField(flat, field) {
   const matchers = ALIAS_MATCHERS[field];
   if (!matchers) throw new Error(`Unknown lead field: ${field}`);
+  return matchAliases(flat, matchers);
+}
 
+/**
+ * The same read, against an alias list the caller supplies.
+ *
+ * The spreadsheet importer has columns no ad form ever sends — a note, a
+ * status, a paid amount — and they deserve the same exact-then-partial,
+ * ASCII-word-boundary matching as the rest rather than a second, weaker
+ * implementation that behaves differently on the same file.
+ *
+ * @param {Record<string,string>} flat
+ * @param {string[]} aliases
+ * @returns {string}
+ */
+export function readFieldByAliases(flat, aliases) {
+  if (!Array.isArray(aliases)) {
+    throw new Error('readFieldByAliases expects an array of aliases');
+  }
+  return matchAliases(flat, buildMatchers(aliases));
+}
+
+function matchAliases(flat, matchers) {
   for (const { alias } of matchers) {
     if (flat[alias]) return flat[alias];
   }
@@ -233,29 +256,19 @@ export async function resolveBranch(rawBranch) {
   );
 }
 
-/** Same idea for the requested course. */
-export async function resolveCourse(rawCourse) {
-  if (!rawCourse) return null;
-  const needle = String(rawCourse).trim().toLowerCase();
-  if (!needle) return null;
-
-  const courses = await Course.find({ isActive: true }).select('code name').lean();
-  return (
-    courses.find((c) =>
-      [c.code, c.name?.ar, c.name?.en].filter(Boolean).some((label) => {
-        const l = String(label).toLowerCase();
-        return needle.includes(l) || l.includes(needle);
-      }),
-    ) ?? null
-  );
-}
-
 /**
- * Read the five fields Tamkeen cares about out of a platform answer list, and
- * resolve the branch and course references.
+ * Read the fields Tamkeen cares about out of a platform answer list, and
+ * resolve the branch reference.
+ *
+ * The course is deliberately *not* resolved against a catalogue. The centre
+ * runs a different set of diplomas every term and the names on the ad creative
+ * are the names the customer typed into the form; matching them against an
+ * internally maintained list meant a new campaign produced leads with no
+ * course until someone remembered to add a row. The text from the ad is the
+ * course now, verbatim, and the dashboard groups by it.
  *
  * @param {any} answers  platform answer list in any of the supported shapes
- * @returns {Promise<{fullName,phone,email,courseRaw,branchRaw,course,branch,flat}>}
+ * @returns {Promise<{fullName,phone,email,courseRaw,branchRaw,branch,flat}>}
  */
 export async function extractLeadIdentity(answers) {
   const flat = flattenAnswers(answers);
@@ -273,7 +286,7 @@ export async function extractLeadIdentity(answers) {
   const branchRaw = real(readField(flat, 'branch'));
   const countryRaw = real(readField(flat, 'country'));
 
-  const [branch, course] = await Promise.all([resolveBranch(branchRaw), resolveCourse(courseRaw)]);
+  const branch = await resolveBranch(branchRaw);
 
   return {
     // Keyed by the question as asked, for the agent to read.
@@ -286,7 +299,6 @@ export async function extractLeadIdentity(answers) {
     courseRaw: courseRaw || undefined,
     branchRaw: branchRaw || undefined,
     countryRaw: countryRaw || undefined,
-    course: course?._id,
     branch: branch?._id,
     isTest,
     flat,

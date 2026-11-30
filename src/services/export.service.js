@@ -29,7 +29,6 @@ export async function buildLeadExport(user, filter = {}) {
   const leads = await Lead.find({ ...filter, ...leadScopeFilter(user) })
     .populate('assignedTo', 'name email')
     .populate('branch', 'code name')
-    .populate('course', 'code name')
     .sort({ createdAt: -1 })
     .limit(EXPORT_MAX_ROWS)
     .lean();
@@ -44,7 +43,7 @@ export async function buildLeadExport(user, filter = {}) {
     source: l.source ?? '',
     network: l.meta?.network ?? '',
     campaign: l.meta?.campaignName ?? '',
-    course: l.course?.name?.ar || l.course?.name?.en || l.courseRaw || '',
+    course: l.courseRaw || '',
     branch: l.branch?.name?.ar || l.branch?.name?.en || l.branchRaw || '',
     assignedTo: l.assignedTo?.name ?? '',
     contactAttempts: l.contactAttempts ?? 0,

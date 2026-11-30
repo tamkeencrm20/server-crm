@@ -12,7 +12,6 @@ import { notFoundHandler, errorHandler } from './middleware/error.js';
 import authRoutes from './modules/auth/auth.routes.js';
 import userRoutes from './modules/users/users.routes.js';
 import branchRoutes from './modules/branches/branches.routes.js';
-import courseRoutes from './modules/courses/courses.routes.js';
 import leadRoutes from './modules/leads/leads.routes.js';
 import notificationRoutes from './modules/notifications/notifications.routes.js';
 import deviceRoutes from './modules/devices/devices.routes.js';
@@ -117,7 +116,6 @@ export function createApp() {
   app.use('/api/auth', authRoutes);
   app.use('/api/users', userRoutes);
   app.use('/api/branches', branchRoutes);
-  app.use('/api/courses', courseRoutes);
   app.use('/api/leads', leadRoutes);
   app.use('/api/notifications', notificationRoutes);
   app.use('/api/devices', deviceRoutes);

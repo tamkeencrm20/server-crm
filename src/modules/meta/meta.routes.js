@@ -23,7 +23,6 @@ import {
   fetchLeadFromGraph,
   mapGraphLeadToDraft,
   resolveBranch,
-  resolveCourse,
   branchCodeForPage,
   tokenForPage,
 } from '../../services/meta.service.js';
@@ -422,65 +421,6 @@ router.post(
     }
 
     res.json({ success: true, data: { leadId: result.leadId, duplicate: result.duplicate } });
-  }),
-);
-
-/**
- * Feed the pipeline a synthetic lead in exactly the shape a Meta form sends.
- * Lets the whole automation chain be tested before the Business account is
- * connected. Admin only, and refused in production.
- */
-const simulateSchema = z.object({
-  fullName: z.string().trim().min(2),
-  phone: z.string().trim().min(6),
-  email: z.string().email().optional(),
-  course: z.string().trim().optional(),
-  branch: z.string().trim().optional(),
-  platform: z.enum(['fb', 'ig']).default('fb'),
-});
-
-router.post(
-  '/simulate-lead',
-  requireMediaBuyer,
-  validate(simulateSchema),
-  asyncHandler(async (req, res) => {
-    if (env.isProd) throw badRequest('Lead simulation is disabled in production');
-
-    const [branch, course] = await Promise.all([
-      resolveBranch(req.body.branch),
-      resolveCourse(req.body.course),
-    ]);
-
-    const result = await intakeLead(
-      {
-        fullName: req.body.fullName,
-        phone: req.body.phone,
-        email: req.body.email,
-        courseRaw: req.body.course,
-        branchRaw: req.body.branch,
-        course: course?._id,
-        branch: branch?._id,
-        source: req.body.platform === 'ig' ? 'meta_instagram' : 'meta_facebook',
-        meta: {
-          network: 'meta',
-          leadgenId: `meta:sim_${Date.now()}`,
-          formName: 'Simulated form',
-          platform: req.body.platform,
-          createdTime: new Date(),
-        },
-      },
-      { autoAssign: true },
-    );
-
-    res.status(201).json({
-      success: true,
-      data: {
-        leadId: result.lead._id,
-        duplicate: result.duplicate,
-        assignedTo: result.assignment?.agent?.name ?? null,
-        reason: result.assignment?.reason ?? null,
-      },
-    });
   }),
 );
 

@@ -9,7 +9,6 @@ const assignmentSchema = new mongoose.Schema(
   {
     lead: { type: mongoose.Schema.Types.ObjectId, ref: 'Lead', required: true, index: true },
     branch: { type: mongoose.Schema.Types.ObjectId, ref: 'Branch', index: true },
-    course: { type: mongoose.Schema.Types.ObjectId, ref: 'Course' },
 
     assignedTo: { type: mongoose.Schema.Types.ObjectId, ref: 'User', index: true },
     previousAssignee: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },

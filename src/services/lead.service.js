@@ -6,7 +6,12 @@ import env from '../config/env.js';
 import logger from '../utils/logger.js';
 import { normalizePhone } from '../utils/phone.js';
 import { assignLead } from './distribution.service.js';
-import { notifyLeadEnrolled } from './notification.service.js';
+import {
+  notifyLeadArrived,
+  notifyLeadEnrolled,
+  notifyStatusChanged,
+} from './notification.service.js';
+import { leadWatchers, statusWatchers } from './audience.service.js';
 import { emitTo, room } from './realtime.js';
 import {
   ACTIVITY_TYPE,
@@ -125,6 +130,15 @@ export async function intakeLead(draft, { autoAssign = true, createdBy, throwOnD
     assignment = await assignLead(lead, { notify });
   }
 
+  // The agent was told directly by assignLead. Everyone else who watches the
+  // branch — its leaders, its media buyer, the admins — is copied in here,
+  // once, rather than each of them polling a list they are not looking at.
+  if (deliverable) {
+    leadWatchers(lead, assignment?.agent?._id)
+      .then((ids) => notifyLeadArrived(ids, lead, assignment?.agent?.name))
+      .catch((err) => logger.error('Could not notify the branch about a new lead', err));
+  }
+
   emitTo([room.branch(String(lead.branch)), room.admins()], 'lead:created', {
     leadId: String(lead._id),
     fullName: lead.fullName,
@@ -229,6 +243,10 @@ export async function changeLeadStatus(lead, nextStatus, actor, extra = {}) {
       actor.name,
     );
   }
+
+  statusWatchers(lead, actor?._id)
+    .then((ids) => notifyStatusChanged(ids, lead, { from: current, to: nextStatus, actorName: actor?.name }))
+    .catch((err) => logger.error('Could not notify about a status change', err));
 
   emitTo([room.branch(String(lead.branch)), room.admins()], 'lead:status', {
     leadId: String(lead._id),

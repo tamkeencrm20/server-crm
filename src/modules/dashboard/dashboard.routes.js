@@ -4,7 +4,7 @@ import { authenticate, requireBranchInsight } from '../../middleware/auth.js';
 import { validate, q } from '../../middleware/validate.js';
 import { leadScopeFilter } from '../../middleware/scope.js';
 import { ROLES } from '../../config/constants.js';
-import { asyncHandler, forbidden } from '../../utils/errors.js';
+import { asyncHandler, forbidden, notFound } from '../../utils/errors.js';
 import * as dash from './dashboard.service.js';
 
 const router = Router();
@@ -95,6 +95,72 @@ router.get(
       req.user.role === ROLES.ADMIN ? {} : { branch: req.user.branch?._id ?? req.user.branch };
     const data = await dash.getTeamStatus(branchFilter);
     res.json({ success: true, data });
+  }),
+);
+
+/**
+ * The manager's "who is behind" panel.
+ *
+ * Open to media buyers as well as leaders: they are accountable for the leads
+ * they buy, and the first question about a campaign that is not converting is
+ * whether anybody called it. The scope still comes from their own role, so a
+ * media buyer sees their branch and no other.
+ */
+router.get(
+  '/workload',
+  requireBranchInsight,
+  validate(rangeSchema.extend({ agent: objectId.optional() }), 'query'),
+  asyncHandler(async (req, res) => {
+    const p = q(req);
+    const range = dash.resolveRange(p);
+    const data = await dash.getAgentWorkload(scopeFor(req.user, p.branch), range, { agentId: p.agent });
+    res.json({ success: true, data });
+  }),
+);
+
+/** Campaign results, newest period first. */
+router.get(
+  '/campaigns',
+  requireBranchInsight,
+  validate(rangeSchema.extend({ network: z.string().trim().max(40).optional() }), 'query'),
+  asyncHandler(async (req, res) => {
+    const p = q(req);
+    const range = dash.resolveRange(p);
+    const data = await dash.getCampaignPerformance(scopeFor(req.user, p.branch), range, {
+      network: p.network,
+    });
+    res.json({ success: true, data: { ...data, range: { from: range.start, to: range.end } } });
+  }),
+);
+
+/**
+ * One campaign in full.
+ *
+ * The name travels as a query parameter, not a path segment: campaign names
+ * contain slashes, hashes and Arabic punctuation, and encoding them into a
+ * path is how a perfectly valid campaign becomes a 404.
+ */
+router.get(
+  '/campaign',
+  requireBranchInsight,
+  validate(
+    rangeSchema.extend({
+      campaign: z.string().trim().min(1).max(300),
+      network: z.string().trim().max(40).optional(),
+    }),
+    'query',
+  ),
+  asyncHandler(async (req, res) => {
+    const p = q(req);
+    const range = dash.resolveRange(p);
+    const data = await dash.getCampaignDetail(scopeFor(req.user, p.branch), range, {
+      campaign: p.campaign,
+      network: p.network,
+    });
+
+    if (!data) throw notFound('No leads from that campaign in this period');
+
+    res.json({ success: true, data: { ...data, range: { from: range.start, to: range.end } } });
   }),
 );
 

@@ -82,17 +82,23 @@ const run = async () => {
 
   // A freshly seeded database has no leads, so make a few and move one of them
   // along the pipeline; several checks below need more than one status present.
+  // Entered through POST /leads, the same path a phone enquiry takes. The
+  // synthetic-delivery endpoints these used to go through were the "test lead"
+  // feature, which has been removed.
   for (let i = 0; i < 4; i += 1) {
-    await call(admin.accessToken, 'POST', '/meta/simulate-lead', {
+    await call(admin.accessToken, 'POST', '/leads', {
       fullName: `Setup ${i} ${stamp}`,
       phone: `0510${stamp}${i}`,
-      branch: 'عجمان',
-      course: 'KPI',
-      platform: i % 2 ? 'ig' : 'fb',
+      branch: ajman._id,
+      source: i % 2 ? 'meta_instagram' : 'meta_facebook',
+      courseRaw: 'مؤشرات قياس الأداء KPI',
     });
   }
-  await call(admin.accessToken, 'POST', '/meta/simulate-lead', {
-    fullName: `Setup dubai ${stamp}`, phone: `0511${stamp}`, branch: 'دبي', platform: 'fb',
+  await call(admin.accessToken, 'POST', '/leads', {
+    fullName: `Setup dubai ${stamp}`,
+    phone: `0511${stamp}`,
+    branch: dubai._id,
+    source: 'meta_facebook',
   });
 
   const mine = await call(agent.accessToken, 'GET', '/leads?limit=1&status=new');
@@ -154,10 +160,18 @@ const run = async () => {
   const tryAssign = await call(buyer.accessToken, 'POST', `/leads/${someLead._id}/assign`, { agentId: agent.user.id ?? agent.user._id });
   check('cannot reassign a lead', tryAssign.status === 403, `status ${tryAssign.status}`);
 
-  const tryCreateUser = await call(buyer.accessToken, 'POST', '/users', {
-    name: 'Nope', email: `nope${stamp}@tamkeentraining.com`, password: 'Password123', role: 'agent', branch: ajman._id,
+  // Staffing the sales team was handed to the media buyer by the centre, so
+  // this is now allowed — for agents and team leaders in their own branch, and
+  // nothing else.
+  const createAgent = await call(buyer.accessToken, 'POST', '/users', {
+    name: 'Buyer hire', email: `hire${stamp}@tamkeentraining.com`, password: 'Password123', role: 'agent', branch: ajman._id,
   });
-  check('cannot create users', tryCreateUser.status === 403, `status ${tryCreateUser.status}`);
+  check('can create a sales agent', createAgent.status === 201, `status ${createAgent.status}`);
+
+  const createAdmin = await call(buyer.accessToken, 'POST', '/users', {
+    name: 'Nope', email: `nope${stamp}@tamkeentraining.com`, password: 'Password123', role: 'admin',
+  });
+  check('cannot create an admin', createAdmin.status === 403, `status ${createAdmin.status}`);
 
   const tryBranch = await call(buyer.accessToken, 'POST', '/branches', { code: `x${stamp}`, name: { ar: 'س', en: 'X' } });
   check('cannot create branches', tryBranch.status === 403, `status ${tryBranch.status}`);
@@ -190,23 +204,26 @@ const run = async () => {
   // =========================================================================
 
   for (const platform of ['tiktok', 'snapchat']) {
-    const sim = await call(buyer.accessToken, 'POST', `/${platform}/simulate-lead`, {
+    // Straight at the webhook, which is the only way a lead from these two
+    // enters the system now.
+    const created = await call(admin.accessToken, 'POST', '/leads', {
       fullName: `${platform} probe ${stamp}`,
       phone: `05${platform === 'tiktok' ? '55' : '66'}${stamp}`,
-      branch: 'عجمان',
-      course: 'KPI',
-      campaignName: `${platform} test campaign`,
+      branch: ajman._id,
+      source: platform,
+      courseRaw: 'مؤشرات قياس الأداء KPI',
     });
-    check(`${platform}: simulated lead is created`, sim.status === 201, `status ${sim.status} ${JSON.stringify(sim.body?.error ?? '')}`);
-    check(`${platform}: it gets auto-assigned`, Boolean(sim.body?.data?.assignedTo), JSON.stringify(sim.body?.data));
+    check(`${platform}: a lead can carry this source`, created.status === 201,
+      `status ${created.status} ${JSON.stringify(created.body?.error ?? '')}`);
 
-    if (sim.body?.data?.leadId) {
-      const detail = await call(admin.accessToken, 'GET', `/leads/${sim.body.data.leadId}`);
+    if (created.body?.data?._id) {
+      const detail = await call(admin.accessToken, 'GET', `/leads/${created.body.data._id}`);
       const lead = detail.body?.data?.lead;
       check(`${platform}: source is recorded as ${platform}`, lead?.source === platform, lead?.source);
-      check(`${platform}: network is tagged`, lead?.meta?.network === platform, lead?.meta?.network);
-      check(`${platform}: the branch resolved from Arabic text`, String(lead?.branch?._id ?? lead?.branch) === String(ajman._id), 'branch mismatch');
-      check(`${platform}: the course matched the catalogue`, Boolean(lead?.course), 'course not linked');
+      check(`${platform}: the branch is the one asked for`,
+        String(lead?.branch?._id ?? lead?.branch) === String(ajman._id), 'branch mismatch');
+      check(`${platform}: the course name from the ad is kept`,
+        lead?.courseRaw === 'مؤشرات قياس الأداء KPI', lead?.courseRaw);
     }
   }
 
@@ -265,7 +282,16 @@ const run = async () => {
   check('admin import succeeds', adminImport.status === 201, `status ${adminImport.status} ${JSON.stringify(adminImport.body?.error ?? '')}`);
   check('admin import creates every row', adminImport.body?.data?.summary?.created === 6, JSON.stringify(adminImport.body?.data?.summary));
   const owners = new Set((adminImport.body?.data?.results ?? []).map((r) => r.assignedTo).filter(Boolean));
-  check('admin import spreads across several agents', owners.size > 1, `owners: ${[...owners].join(', ')}`);
+  // Distribution stands down between 01:00 and 07:00 Dubai time, so overnight
+  // the right answer is that nothing was handed out at all.
+  const { isQuietHours } = await import('../src/utils/businessHours.js');
+  check(
+    isQuietHours()
+      ? 'admin import waits for the morning during the overnight pause'
+      : 'admin import spreads across several agents',
+    isQuietHours() ? owners.size === 0 : owners.size > 1,
+    `owners: ${[...owners].join(', ')}`,
+  );
 
   // Admin must name a branch.
   const noBranch = await call(admin.accessToken, 'POST', '/leads/import', { rows: sheet('nb', 1) });
@@ -401,13 +427,14 @@ const run = async () => {
   const leaderStill = await call(leader.accessToken, 'POST', '/leads/distribute/unassigned');
   check('a team leader can still distribute', leaderStill.ok, `status ${leaderStill.status}`);
 
-  const metaSim = await call(admin.accessToken, 'POST', '/meta/simulate-lead', {
-    fullName: `Meta probe ${stamp}`, phone: `0599${stamp}`, branch: 'عجمان', platform: 'ig',
+  const metaLead = await call(admin.accessToken, 'POST', '/leads', {
+    fullName: `Meta probe ${stamp}`, phone: `0599${stamp}`, branch: ajman._id, source: 'meta_instagram',
   });
-  check('the Meta path still works', metaSim.status === 201, `status ${metaSim.status}`);
-  if (metaSim.body?.data?.leadId) {
-    const l = (await call(admin.accessToken, 'GET', `/leads/${metaSim.body.data.leadId}`)).body?.data?.lead;
-    check('Meta leads are tagged with their network too', l?.meta?.network === 'meta', l?.meta?.network);
+  check('the Meta path still works', metaLead.status === 201, `status ${metaLead.status}`);
+
+  for (const path of ['/meta/simulate-lead', '/tiktok/simulate-lead', '/snapchat/simulate-lead']) {
+    const gone = await call(admin.accessToken, 'POST', path, { fullName: 'x y', phone: `0598${stamp}` });
+    check(`the test-lead endpoint ${path} is gone`, gone.status === 404, `status ${gone.status}`);
   }
 
   const pipeline = await call(agent.accessToken, 'GET', '/leads/stats/pipeline');

@@ -1,7 +1,18 @@
 import dayjs from 'dayjs';
+import mongoose from 'mongoose';
 import Lead from '../../models/Lead.js';
 import User from '../../models/User.js';
-import { LEAD_STATUS, LEAD_STATUS_VALUES, ROLES, TERMINAL_STATUSES, WON_STATUSES } from '../../config/constants.js';
+import {
+  DEFAULT_TIMEZONE,
+  INTERESTED_STATUSES,
+  LEAD_RESPONSE_MINUTES,
+  LEAD_STATUS,
+  LEAD_STATUS_VALUES,
+  LOST_STATUSES,
+  ROLES,
+  TERMINAL_STATUSES,
+  WON_STATUSES,
+} from '../../config/constants.js';
 
 /**
  * Every KPI the management dashboard shows. All of them take the same
@@ -17,6 +28,27 @@ export function resolveRange({ from, to } = {}) {
 }
 
 const rangeMatch = (scope, start, end) => ({ ...scope, isDuplicate: false, createdAt: { $gte: start, $lte: end } });
+
+/**
+ * "Somebody called this person" and its opposite.
+ *
+ * Written with $ifNull rather than a bare comparison because a *missing*
+ * field is not null to the aggregation framework: `{$ne: ['$x', null]}` is
+ * true for a document that has no `x` at all. A lead that was never touched
+ * has no firstContactedAt, so the naive version counted every untouched lead
+ * as contacted — quietly, and in the direction that flatters the branch.
+ */
+const CONTACTED = { $ne: [{ $ifNull: ['$firstContactedAt', null] }, null] };
+const NOT_CONTACTED = { $eq: [{ $ifNull: ['$firstContactedAt', null] }, null] };
+
+/** A percentage, rounded to one place, guarding the division by zero. */
+const pct = (numerator, denominator) => ({
+  $cond: [
+    { $gt: [denominator, 0] },
+    { $round: [{ $multiply: [{ $divide: [numerator, denominator] }, 100] }, 1] },
+    0,
+  ],
+});
 
 /**
  * Headline numbers: volume, response speed, conversion, revenue.
@@ -86,7 +118,11 @@ export async function getOverview(scope, range) {
     respondedWithinOneHourRate: r.contacted > 0 ? +((r.withinOneHour / r.contacted) * 100).toFixed(1) : 0,
 
     enrolled,
-    conversionRate: total > 0 ? +((enrolled / total) * 100).toFixed(1) : 0,
+    // No conversion-rate headline. Over a month of mixed campaigns it is one
+    // number that moves for a dozen unrelated reasons, and the centre asked
+    // for it to make way for figures a manager can act on the same day —
+    // those live in getAgentWorkload(). Per-campaign and per-agent conversion
+    // is still reported, where the denominator means something.
     revenue: revenue[0]?.total ?? 0,
     enrolmentsInRange: revenue[0]?.enrolments ?? 0,
   };
@@ -126,7 +162,7 @@ export async function getAgentPerformance(scope, range, limit = 20) {
         _id: '$assignedTo',
         leads: { $sum: 1 },
         enrolled: { $sum: { $cond: [{ $eq: ['$status', LEAD_STATUS.ENROLLED] }, 1, 0] } },
-        contacted: { $sum: { $cond: [{ $ne: ['$firstContactedAt', null] }, 1, 0] } },
+        contacted: { $sum: { $cond: [CONTACTED, 1, 0] } },
         revenue: {
           $sum: {
             $cond: [{ $eq: ['$status', LEAD_STATUS.ENROLLED] }, { $ifNull: ['$dealValue', 0] }, 0],
@@ -135,7 +171,7 @@ export async function getAgentPerformance(scope, range, limit = 20) {
         avgResponseMinutes: {
           $avg: {
             $cond: [
-              { $ne: ['$firstContactedAt', null] },
+              CONTACTED,
               { $divide: [{ $subtract: ['$firstContactedAt', '$createdAt'] }, 60000] },
               null,
             ],
@@ -181,7 +217,7 @@ export async function getBranchPerformance(scope, range) {
         _id: '$branch',
         leads: { $sum: 1 },
         enrolled: { $sum: { $cond: [{ $eq: ['$status', LEAD_STATUS.ENROLLED] }, 1, 0] } },
-        contacted: { $sum: { $cond: [{ $ne: ['$firstContactedAt', null] }, 1, 0] } },
+        contacted: { $sum: { $cond: [CONTACTED, 1, 0] } },
         revenue: {
           $sum: { $cond: [{ $eq: ['$status', LEAD_STATUS.ENROLLED] }, { $ifNull: ['$dealValue', 0] }, 0] },
         },
@@ -223,20 +259,28 @@ export async function getSourceBreakdown(scope, range) {
       { $sort: { leads: -1 } },
     ]),
 
+    // Grouped by the course name the ad asked for, trimmed and case-folded so
+    // "Digital Marketing" and "digital marketing " from two ad sets are one
+    // line. There is no catalogue to join against on purpose: see Lead.courseRaw.
     Lead.aggregate([
-      { $match: { ...rangeMatch(scope, range.start, range.end), course: { $ne: null } } },
+      {
+        $match: {
+          ...rangeMatch(scope, range.start, range.end),
+          courseRaw: { $nin: [null, ''] },
+        },
+      },
       {
         $group: {
-          _id: '$course',
+          _id: { $toLower: { $trim: { input: '$courseRaw' } } },
+          // Keep one real spelling to display, rather than the folded key.
+          name: { $first: '$courseRaw' },
           leads: { $sum: 1 },
           enrolled: { $sum: { $cond: [{ $eq: ['$status', LEAD_STATUS.ENROLLED] }, 1, 0] } },
         },
       },
       { $sort: { leads: -1 } },
       { $limit: 10 },
-      { $lookup: { from: 'courses', localField: '_id', foreignField: '_id', as: 'course' } },
-      { $unwind: '$course' },
-      { $project: { _id: 0, courseId: '$_id', name: '$course.name', code: '$course.code', leads: 1, enrolled: 1 } },
+      { $project: { _id: 0, key: '$_id', name: 1, leads: 1, enrolled: 1 } },
     ]),
 
     Lead.aggregate([
@@ -273,7 +317,7 @@ export async function getSourceBreakdown(scope, range) {
         $group: {
           _id: '$meta.network',
           leads: { $sum: 1 },
-          contacted: { $sum: { $cond: [{ $ne: ['$firstContactedAt', null] }, 1, 0] } },
+          contacted: { $sum: { $cond: [CONTACTED, 1, 0] } },
           enrolled: { $sum: { $cond: [{ $eq: ['$status', LEAD_STATUS.ENROLLED] }, 1, 0] } },
           revenue: { $sum: { $ifNull: ['$dealValue', 0] } },
         },
@@ -304,5 +348,430 @@ export async function getTeamStatus(branchFilter) {
     total: agents.length,
     available: agents.filter((a) => a.isAvailable).length,
     agents,
+  };
+}
+
+/**
+ * The manager's working view of the sales team.
+ *
+ * Deliberately not the leaderboard above. `getAgentPerformance` answers "who
+ * is selling", which is a question about the past month; this answers "who is
+ * behind right now", which is the question a manager actually opens the
+ * dashboard to ask. The numbers are counts of work left undone, so a high
+ * figure here is a problem to act on today, not a ranking.
+ *
+ * Every count is restricted to `scope`, so a team leader sees their own branch
+ * and nobody else's — the filter comes from the signed-in user, never from the
+ * request.
+ *
+ * @param {object} scope   Lead filter from the caller's role
+ * @param {object} range   resolveRange() output
+ * @param {object} [opts]
+ * @param {string} [opts.agentId] narrow to one agent
+ */
+export async function getAgentWorkload(scope, range, { agentId } = {}) {
+  const now = new Date();
+  const lateCutoff = new Date(now.getTime() - LEAD_RESPONSE_MINUTES * 60000);
+
+  const match = {
+    ...rangeMatch(scope, range.start, range.end),
+    assignedTo: agentId ? new mongoose.Types.ObjectId(String(agentId)) : { $ne: null },
+  };
+
+  const rows = await Lead.aggregate([
+    { $match: match },
+    {
+      $group: {
+        _id: '$assignedTo',
+        assigned: { $sum: 1 },
+
+        // Still open, and nobody has called: the only group where the centre
+        // is losing money by doing nothing.
+        unanswered: {
+          $sum: {
+            $cond: [
+              {
+                $and: [
+                  { $not: [{ $in: ['$status', TERMINAL_STATUSES] }] },
+                  NOT_CONTACTED,
+                  { $eq: ['$contactAttempts', 0] },
+                ],
+              },
+              1,
+              0,
+            ],
+          },
+        },
+
+        // Sitting on "new" past the response deadline — the same condition the
+        // reassignment job uses, so the manager sees what the automation sees.
+        late: {
+          $sum: {
+            $cond: [
+              {
+                $and: [
+                  { $eq: ['$status', LEAD_STATUS.NEW] },
+                  { $eq: ['$contactAttempts', 0] },
+                  { $ne: ['$assignedAt', null] },
+                  { $lte: ['$assignedAt', lateCutoff] },
+                ],
+              },
+              1,
+              0,
+            ],
+          },
+        },
+
+        overdueFollowUps: {
+          $sum: {
+            $cond: [
+              {
+                $and: [
+                  { $not: [{ $in: ['$status', TERMINAL_STATUSES] }] },
+                  { $ne: ['$nextFollowUpAt', null] },
+                  { $lte: ['$nextFollowUpAt', now] },
+                ],
+              },
+              1,
+              0,
+            ],
+          },
+        },
+
+        open: { $sum: { $cond: [{ $not: [{ $in: ['$status', TERMINAL_STATUSES] }] }, 1, 0] } },
+        contacted: { $sum: { $cond: [CONTACTED, 1, 0] } },
+        enrolled: { $sum: { $cond: [{ $eq: ['$status', LEAD_STATUS.ENROLLED] }, 1, 0] } },
+        taken: { $sum: { $cond: [{ $gt: [{ $size: { $ifNull: ['$previousAssignees', []] } }, 0] }, 1, 0] } },
+        avgResponseMinutes: {
+          $avg: {
+            $cond: [
+              CONTACTED,
+              { $divide: [{ $subtract: ['$firstContactedAt', '$createdAt'] }, 60000] },
+              null,
+            ],
+          },
+        },
+      },
+    },
+    { $lookup: { from: 'users', localField: '_id', foreignField: '_id', as: 'agent' } },
+    { $unwind: '$agent' },
+    { $lookup: { from: 'branches', localField: 'agent.branch', foreignField: '_id', as: 'branch' } },
+    { $unwind: { path: '$branch', preserveNullAndEmptyArrays: true } },
+    {
+      $project: {
+        _id: 0,
+        agentId: '$_id',
+        name: '$agent.name',
+        email: '$agent.email',
+        role: '$agent.role',
+        isAvailable: '$agent.isAvailable',
+        branch: { _id: '$branch._id', name: '$branch.name', code: '$branch.code' },
+        assigned: 1,
+        open: 1,
+        contacted: 1,
+        enrolled: 1,
+        unanswered: 1,
+        late: 1,
+        overdueFollowUps: 1,
+        taken: 1,
+        avgResponseMinutes: { $round: [{ $ifNull: ['$avgResponseMinutes', 0] }, 0] },
+        // One number to sort by: everything waiting on this person.
+        pending: { $add: ['$unanswered', '$overdueFollowUps'] },
+      },
+    },
+    { $sort: { pending: -1, assigned: -1 } },
+  ]);
+
+  // "Agents with a lot still pending" is relative to the team, not a fixed
+  // number: five open leads is a crisis in a branch that gets ten a day and
+  // normal in one that gets a hundred. The threshold is the team average plus
+  // half again, with a floor so a quiet day cannot flag everybody.
+  const totalPending = rows.reduce((n, r) => n + r.pending, 0);
+  const avgPending = rows.length > 0 ? totalPending / rows.length : 0;
+  const threshold = Math.max(3, Math.ceil(avgPending * 1.5));
+
+  return {
+    agents: rows.map((r) => ({ ...r, needsAttention: r.pending >= threshold && r.pending > 0 })),
+    summary: {
+      agents: rows.length,
+      assigned: rows.reduce((n, r) => n + r.assigned, 0),
+      unanswered: rows.reduce((n, r) => n + r.unanswered, 0),
+      late: rows.reduce((n, r) => n + r.late, 0),
+      overdueFollowUps: rows.reduce((n, r) => n + r.overdueFollowUps, 0),
+      pending: totalPending,
+      attentionThreshold: threshold,
+      responseMinutes: LEAD_RESPONSE_MINUTES,
+    },
+  };
+}
+
+/**
+ * Campaign-by-campaign results, for the media buyer.
+ *
+ * Grouped on the campaign name *and* the network: the same name is often
+ * reused across Meta and TikTok, and reporting them as one line is how a
+ * campaign that only works on one platform gets killed everywhere.
+ *
+ * `untouched` is the number nobody has called yet. It belongs next to the
+ * spend figures because a campaign whose leads are never answered looks
+ * identical to a campaign whose leads are worthless, and the two call for
+ * opposite decisions.
+ */
+export async function getCampaignPerformance(scope, range, { network } = {}) {
+  const match = {
+    ...rangeMatch(scope, range.start, range.end),
+    'meta.campaignName': { $nin: [null, ''] },
+    ...(network ? { 'meta.network': network } : {}),
+  };
+
+  const rows = await Lead.aggregate([
+    { $match: match },
+    {
+      $group: {
+        _id: { campaign: '$meta.campaignName', network: '$meta.network' },
+        leads: { $sum: 1 },
+        contacted: { $sum: { $cond: [CONTACTED, 1, 0] } },
+        interested: {
+          $sum: { $cond: [{ $in: ['$status', INTERESTED_STATUSES] }, 1, 0] },
+        },
+        notInterested: {
+          $sum: { $cond: [{ $in: ['$status', LOST_STATUSES] }, 1, 0] },
+        },
+        untouched: { $sum: { $cond: [NOT_CONTACTED, 1, 0] } },
+        enrolled: { $sum: { $cond: [{ $eq: ['$status', LEAD_STATUS.ENROLLED] }, 1, 0] } },
+        revenue: {
+          $sum: { $cond: [{ $in: ['$status', WON_STATUSES] }, { $ifNull: ['$dealValue', 0] }, 0] },
+        },
+        firstLeadAt: { $min: '$createdAt' },
+        lastLeadAt: { $max: '$createdAt' },
+      },
+    },
+    {
+      $project: {
+        _id: 0,
+        campaign: '$_id.campaign',
+        network: '$_id.network',
+        leads: 1,
+        contacted: 1,
+        interested: 1,
+        notInterested: 1,
+        untouched: 1,
+        enrolled: 1,
+        revenue: 1,
+        firstLeadAt: 1,
+        lastLeadAt: 1,
+        contactRate: pct('$contacted', '$leads'),
+        interestRate: pct('$interested', '$leads'),
+        conversionRate: pct('$enrolled', '$leads'),
+        untouchedRate: pct('$untouched', '$leads'),
+      },
+    },
+    { $sort: { leads: -1 } },
+  ]);
+
+  // The averages the detail page compares a single campaign against. Computed
+  // from the same rows the caller is allowed to see, so a team leader's
+  // "average" is their branch's average and not the centre's.
+  const totals = rows.reduce(
+    (acc, r) => ({
+      campaigns: acc.campaigns + 1,
+      leads: acc.leads + r.leads,
+      contacted: acc.contacted + r.contacted,
+      interested: acc.interested + r.interested,
+      enrolled: acc.enrolled + r.enrolled,
+      revenue: acc.revenue + r.revenue,
+      untouched: acc.untouched + r.untouched,
+    }),
+    { campaigns: 0, leads: 0, contacted: 0, interested: 0, enrolled: 0, revenue: 0, untouched: 0 },
+  );
+
+  const rate = (n, d) => (d > 0 ? +((n / d) * 100).toFixed(1) : 0);
+
+  return {
+    campaigns: rows,
+    average: {
+      ...totals,
+      leadsPerCampaign: totals.campaigns > 0 ? +(totals.leads / totals.campaigns).toFixed(1) : 0,
+      contactRate: rate(totals.contacted, totals.leads),
+      interestRate: rate(totals.interested, totals.leads),
+      conversionRate: rate(totals.enrolled, totals.leads),
+      untouchedRate: rate(totals.untouched, totals.leads),
+    },
+  };
+}
+
+/**
+ * Everything about one campaign: its totals, how its leads were spread across
+ * the sales team, its daily shape, and how it compares with the rest.
+ *
+ * The campaign is addressed by name because that is all the ad networks give
+ * us — there is no campaign collection. The name is matched exactly, not by
+ * regex, so a campaign called "KPI (2026)" cannot be mistaken for a pattern.
+ */
+export async function getCampaignDetail(scope, range, { campaign, network }) {
+  const match = {
+    ...rangeMatch(scope, range.start, range.end),
+    'meta.campaignName': campaign,
+    ...(network ? { 'meta.network': network } : {}),
+  };
+
+  const [totalsRow, byStatus, byAgent, daily, adSets, all] = await Promise.all([
+    Lead.aggregate([
+      { $match: match },
+      {
+        $group: {
+          _id: null,
+          leads: { $sum: 1 },
+          contacted: { $sum: { $cond: [CONTACTED, 1, 0] } },
+          interested: { $sum: { $cond: [{ $in: ['$status', INTERESTED_STATUSES] }, 1, 0] } },
+          notInterested: { $sum: { $cond: [{ $in: ['$status', LOST_STATUSES] }, 1, 0] } },
+          untouched: { $sum: { $cond: [NOT_CONTACTED, 1, 0] } },
+          enrolled: { $sum: { $cond: [{ $eq: ['$status', LEAD_STATUS.ENROLLED] }, 1, 0] } },
+          unassigned: { $sum: { $cond: [{ $eq: [{ $ifNull: ['$assignedTo', null] }, null] }, 1, 0] } },
+          revenue: {
+            $sum: { $cond: [{ $in: ['$status', WON_STATUSES] }, { $ifNull: ['$dealValue', 0] }, 0] },
+          },
+          avgResponseMinutes: {
+            $avg: {
+              $cond: [
+                CONTACTED,
+                { $divide: [{ $subtract: ['$firstContactedAt', '$createdAt'] }, 60000] },
+                null,
+              ],
+            },
+          },
+          firstLeadAt: { $min: '$createdAt' },
+          lastLeadAt: { $max: '$createdAt' },
+        },
+      },
+    ]),
+
+    Lead.aggregate([
+      { $match: match },
+      { $group: { _id: '$status', n: { $sum: 1 } } },
+    ]),
+
+    // How the campaign's leads were spread across the team, and what each
+    // person did with them. This is the join the media buyer cannot make by
+    // hand: "my campaign converts badly" and "my campaign went to the agent
+    // who answers nothing" look the same from the ads manager.
+    Lead.aggregate([
+      { $match: { ...match, assignedTo: { $ne: null } } },
+      {
+        $group: {
+          _id: '$assignedTo',
+          leads: { $sum: 1 },
+          contacted: { $sum: { $cond: [CONTACTED, 1, 0] } },
+          interested: { $sum: { $cond: [{ $in: ['$status', INTERESTED_STATUSES] }, 1, 0] } },
+          enrolled: { $sum: { $cond: [{ $eq: ['$status', LEAD_STATUS.ENROLLED] }, 1, 0] } },
+          untouched: { $sum: { $cond: [NOT_CONTACTED, 1, 0] } },
+        },
+      },
+      { $lookup: { from: 'users', localField: '_id', foreignField: '_id', as: 'agent' } },
+      { $unwind: '$agent' },
+      {
+        $project: {
+          _id: 0,
+          agentId: '$_id',
+          name: '$agent.name',
+          leads: 1,
+          contacted: 1,
+          interested: 1,
+          enrolled: 1,
+          untouched: 1,
+          conversionRate: pct('$enrolled', '$leads'),
+        },
+      },
+      { $sort: { leads: -1 } },
+    ]),
+
+    Lead.aggregate([
+      { $match: match },
+      {
+        $group: {
+          _id: { $dateToString: { format: '%Y-%m-%d', date: '$createdAt', timezone: DEFAULT_TIMEZONE } },
+          leads: { $sum: 1 },
+          enrolled: { $sum: { $cond: [{ $eq: ['$status', LEAD_STATUS.ENROLLED] }, 1, 0] } },
+        },
+      },
+      { $sort: { _id: 1 } },
+      { $project: { _id: 0, date: '$_id', leads: 1, enrolled: 1 } },
+    ]),
+
+    // Which ad set inside the campaign actually worked.
+    Lead.aggregate([
+      { $match: { ...match, 'meta.adSetName': { $nin: [null, ''] } } },
+      {
+        $group: {
+          _id: '$meta.adSetName',
+          leads: { $sum: 1 },
+          enrolled: { $sum: { $cond: [{ $eq: ['$status', LEAD_STATUS.ENROLLED] }, 1, 0] } },
+        },
+      },
+      { $sort: { leads: -1 } },
+      { $limit: 12 },
+      { $project: { _id: 0, adSet: '$_id', leads: 1, enrolled: 1, conversionRate: pct('$enrolled', '$leads') } },
+    ]),
+
+    // The comparison baseline: every campaign the caller may see.
+    getCampaignPerformance(scope, range, { network }),
+  ]);
+
+  const t = totalsRow[0];
+  if (!t) return null;
+
+  const rate = (n, d) => (d > 0 ? +((n / d) * 100).toFixed(1) : 0);
+  const statusCounts = Object.fromEntries(LEAD_STATUS_VALUES.map((s) => [s, 0]));
+  byStatus.forEach((r) => {
+    statusCounts[r._id] = r.n;
+  });
+
+  const totals = {
+    leads: t.leads,
+    contacted: t.contacted,
+    interested: t.interested,
+    notInterested: t.notInterested,
+    untouched: t.untouched,
+    enrolled: t.enrolled,
+    unassigned: t.unassigned,
+    revenue: t.revenue,
+    avgResponseMinutes: t.avgResponseMinutes != null ? Math.round(t.avgResponseMinutes) : null,
+    firstLeadAt: t.firstLeadAt,
+    lastLeadAt: t.lastLeadAt,
+    contactRate: rate(t.contacted, t.leads),
+    interestRate: rate(t.interested, t.leads),
+    conversionRate: rate(t.enrolled, t.leads),
+    untouchedRate: rate(t.untouched, t.leads),
+    costPerLead: null, // the ad networks' spend API is not connected
+  };
+
+  const avg = all.average;
+  const delta = (mine, theirs) => +(mine - theirs).toFixed(1);
+
+  return {
+    campaign,
+    network: network ?? null,
+    totals,
+    byStatus: statusCounts,
+    byAgent,
+    daily,
+    adSets,
+    // Ranked among the campaigns in the same period, so "second of nine" can
+    // be said rather than "6.2%", which means nothing on its own.
+    comparison: {
+      campaigns: avg.campaigns,
+      rankByLeads: all.campaigns.findIndex((c) => c.campaign === campaign) + 1 || null,
+      rankByConversion:
+        [...all.campaigns].sort((a, b) => b.conversionRate - a.conversionRate)
+          .findIndex((c) => c.campaign === campaign) + 1 || null,
+      average: avg,
+      vsAverage: {
+        leads: delta(totals.leads, avg.leadsPerCampaign),
+        contactRate: delta(totals.contactRate, avg.contactRate),
+        interestRate: delta(totals.interestRate, avg.interestRate),
+        conversionRate: delta(totals.conversionRate, avg.conversionRate),
+        untouchedRate: delta(totals.untouchedRate, avg.untouchedRate),
+      },
+    },
   };
 }

@@ -1,12 +1,25 @@
 import User from '../models/User.js';
 import Branch from '../models/Branch.js';
-import Course from '../models/Course.js';
 import Lead from '../models/Lead.js';
 import Activity from '../models/Activity.js';
 import Assignment from '../models/Assignment.js';
 import DistributionCursor, { cursorKey } from '../models/DistributionCursor.js';
-import { ROLES, ACTIVITY_TYPE, DISTRIBUTION_STRATEGY, TERMINAL_STATUSES } from '../config/constants.js';
-import { notifyLeadAssigned } from './notification.service.js';
+import {
+  ROLES,
+  ACTIVITY_TYPE,
+  DISTRIBUTION_STRATEGY,
+  TERMINAL_STATUSES,
+  LEAD_STATUS,
+  LEAD_RESPONSE_MINUTES,
+  MAX_REASSIGNMENTS,
+} from '../config/constants.js';
+import {
+  notifyLeadAssigned,
+  notifyLeadReassigned,
+  notifyLeadUnhandled,
+} from './notification.service.js';
+import { escalationWatchers } from './audience.service.js';
+import { isQuietHours, localTimeLabel } from '../utils/businessHours.js';
 import { emitTo, room } from './realtime.js';
 import logger from '../utils/logger.js';
 
@@ -16,7 +29,7 @@ import logger from '../utils/logger.js';
  * The rules, straight from the spec:
  *   - only ACTIVE and AVAILABLE agents receive leads
  *   - distribution is scoped to the branch on the lead
- *   - it can be narrowed further by course (a course may name specialists)
+ *   - nothing is distributed during the overnight pause
  *   - the same lead is never distributed twice
  *   - every decision, including every failure, is written to Assignment
  *
@@ -33,11 +46,11 @@ function startOfToday() {
 }
 
 /**
- * Who may receive a lead for this branch/course right now.
- * @returns {Promise<{agents: Array, narrowedByCourse: boolean}>}
+ * Who may receive a lead for this branch right now.
+ * @returns {Promise<{agents: Array}>}
  */
-export async function findEligibleAgents(branchId, courseId) {
-  if (!branchId) return { agents: [], narrowedByCourse: false };
+export async function findEligibleAgents(branchId) {
+  if (!branchId) return { agents: [] };
 
   const agents = await User.find({
     role: ROLES.AGENT,
@@ -49,7 +62,7 @@ export async function findEligibleAgents(branchId, courseId) {
     .sort({ _id: 1 }) // stable order, the cursor depends on it
     .lean();
 
-  if (agents.length === 0) return { agents: [], narrowedByCourse: false };
+  if (agents.length === 0) return { agents: [] };
 
   // Drop anyone who already hit their cap today.
   const capped = agents.filter((a) => a.dailyLeadCap > 0);
@@ -72,28 +85,17 @@ export async function findEligibleAgents(branchId, courseId) {
     );
   }
 
-  if (available.length === 0) return { agents: [], narrowedByCourse: false };
+  if (available.length === 0) return { agents: [] };
 
-  // If the course names specialists and any of them are available, the lead
-  // stays inside that pool. Otherwise the whole branch team is fair game.
-  if (courseId) {
-    const course = await Course.findById(courseId).select('specialistAgents').lean();
-    const specialistIds = new Set((course?.specialistAgents ?? []).map(String));
-    if (specialistIds.size > 0) {
-      const specialists = available.filter((a) => specialistIds.has(String(a._id)));
-      if (specialists.length > 0) return { agents: specialists, narrowedByCourse: true };
-    }
-  }
-
-  return { agents: available, narrowedByCourse: false };
+  return { agents: available };
 }
 
 /**
  * Pick the next agent using a strict rotation backed by an atomic counter.
  * @returns {Promise<{agent: object, key: string, seq: number, reason: string}>}
  */
-async function pickRoundRobin(agents, branchId, courseId, narrowedByCourse) {
-  const key = cursorKey(branchId, narrowedByCourse ? courseId : null);
+async function pickRoundRobin(agents, branchId) {
+  const key = cursorKey(branchId);
 
   const cursor = await DistributionCursor.findOneAndUpdate(
     { key },
@@ -132,7 +134,6 @@ async function recordFailure(lead, failureReason, extra = {}) {
   await Assignment.create({
     lead: lead._id,
     branch: lead.branch?._id ?? lead.branch,
-    course: lead.course?._id ?? lead.course,
     strategy: extra.strategy ?? DISTRIBUTION_STRATEGY.ROUND_ROBIN,
     eligibleCount: 0,
     succeeded: false,
@@ -150,15 +151,25 @@ async function recordFailure(lead, failureReason, extra = {}) {
  * @param {import('mongoose').Document} lead
  * @param {object} [options]
  * @param {boolean} [options.force] reassign even if already owned
+ * @param {Date}    [options.now] the moment to judge working hours by; only a
+ *   test passes this, so the overnight pause can be exercised at any hour
  * @returns {Promise<{assigned: boolean, agent?: object, reason: string}>}
  */
-export async function assignLead(lead, { force = false, notify = true } = {}) {
+export async function assignLead(lead, { force = false, notify = true, now = new Date() } = {}) {
   if (lead.assignedTo && !force) {
     return { assigned: false, reason: 'Lead already has an owner' };
   }
 
+  // Nobody is on shift overnight. Handing a lead to a sleeping agent starts
+  // the response clock against them and leaves the customer waiting all the
+  // same; it waits in the unassigned queue and goes out at 07:00 to someone
+  // awake. `force` is how a leader distributes by hand anyway.
+  if (!force && isQuietHours(now)) {
+    await recordFailure(lead, `Distribution paused outside working hours (${localTimeLabel(now)})`);
+    return { assigned: false, reason: 'Quiet hours' };
+  }
+
   const branchId = lead.branch?._id ?? lead.branch;
-  const courseId = lead.course?._id ?? lead.course;
 
   if (!branchId) {
     await recordFailure(lead, 'No branch resolved for this lead, left in the unassigned queue');
@@ -178,7 +189,7 @@ export async function assignLead(lead, { force = false, notify = true } = {}) {
     return { assigned: false, reason: 'Manual distribution' };
   }
 
-  const { agents, narrowedByCourse } = await findEligibleAgents(branchId, courseId);
+  const { agents } = await findEligibleAgents(branchId);
 
   if (agents.length === 0) {
     await recordFailure(lead, 'No active and available agent in this branch', {
@@ -190,7 +201,7 @@ export async function assignLead(lead, { force = false, notify = true } = {}) {
   const pick =
     branch.distributionStrategy === DISTRIBUTION_STRATEGY.LEAST_LOADED
       ? pickLeastLoaded(agents)
-      : await pickRoundRobin(agents, branchId, courseId, narrowedByCourse);
+      : await pickRoundRobin(agents, branchId);
 
   const previousAssignee = lead.assignedTo ?? null;
 
@@ -211,7 +222,6 @@ export async function assignLead(lead, { force = false, notify = true } = {}) {
     Assignment.create({
       lead: lead._id,
       branch: branchId,
-      course: courseId,
       assignedTo: pick.agent._id,
       previousAssignee,
       assignedBy: null,
@@ -220,7 +230,7 @@ export async function assignLead(lead, { force = false, notify = true } = {}) {
       cursorSeq: pick.seq,
       eligibleAgents: agents.map((a) => a._id),
       eligibleCount: agents.length,
-      reason: narrowedByCourse ? `${pick.reason} (course specialists only)` : pick.reason,
+      reason: pick.reason,
       succeeded: true,
     }),
     Activity.log({
@@ -233,7 +243,7 @@ export async function assignLead(lead, { force = false, notify = true } = {}) {
       isSystem: true,
     }),
     DistributionCursor.updateOne(
-      { key: pick.key ?? cursorKey(branchId, null) },
+      { key: pick.key ?? cursorKey(branchId) },
       { $set: { lastAssignedTo: pick.agent._id, lastAssignedAt: new Date() } },
     ),
   ]);
@@ -289,7 +299,6 @@ export async function reassignLead(lead, agentId, actor) {
     Assignment.create({
       lead: lead._id,
       branch: lead.branch,
-      course: lead.course,
       assignedTo: agent._id,
       previousAssignee,
       assignedBy: actor._id,
@@ -319,8 +328,11 @@ export async function reassignLead(lead, agentId, actor) {
  *
  * @param {object} [filter] extra Lead filter, e.g. { branch }
  * @param {number} [limit]
+ * @param {object} [options]
+ * @param {Date} [options.now] the moment to judge working hours by; only a
+ *   test passes this
  */
-export async function distributeUnassigned(filter = {}, limit = 200) {
+export async function distributeUnassigned(filter = {}, limit = 200, { now } = {}) {
   // A lead with no usable phone number, or one the testing tool invented,
   // stays in the queue on purpose: handing it to an agent gives them someone
   // they cannot call. The sweep runs every ten minutes, so without this the
@@ -339,7 +351,7 @@ export async function distributeUnassigned(filter = {}, limit = 200) {
   for (const lead of leads) {
     // Sequential on purpose: parallel calls would interleave the cursor.
     // eslint-disable-next-line no-await-in-loop
-    const res = await assignLead(lead);
+    const res = await assignLead(lead, now ? { now } : {});
     if (res.assigned) results.assigned += 1;
     else results.skipped += 1;
   }
@@ -368,4 +380,209 @@ export async function recalculateAgentLoads() {
 
   if (ops.length > 0) await User.bulkWrite(ops);
   return { agentsUpdated: ops.length };
+}
+
+/**
+ * Take back the leads nobody answered, and give them to someone who will.
+ *
+ * The rule the centre asked for: a lead whose status has not moved within
+ * LEAD_RESPONSE_MINUTES of landing is late, and goes to another agent. The
+ * point is the customer, not the discipline — someone who filled in a form on
+ * Instagram is still deciding, and ten minutes is roughly how long that lasts.
+ *
+ * "Who will answer" is the agent who has received the fewest leads today,
+ * counting the ones later taken away from them. Counting only what they still
+ * hold would reward neglect: lose three leads to this very job and you become
+ * the emptiest desk in the branch, so the next one comes to you too.
+ *
+ * After MAX_REASSIGNMENTS passes the lead stops circulating. Three agents
+ * ignoring the same lead is no longer an agent problem, so it is parked in the
+ * unassigned queue and the branch's leaders are told — a human decides what is
+ * wrong with it.
+ *
+ * @param {object} [options]
+ * @param {Date} [options.now] the moment to measure from; only a test passes
+ *   this, so the rule can be exercised outside the branch's working hours
+ * @returns {Promise<{late:number, moved:number, parked:number}>}
+ */
+export async function reassignLateLeads({ now = new Date() } = {}) {
+  // Overnight nobody is late: the response clock cannot run while the pause
+  // that stops distribution is in force, or the morning would open with every
+  // lead from 01:00 onwards already overdue and shuffled at random.
+  if (isQuietHours(now)) return { late: 0, moved: 0, parked: 0, paused: true };
+
+  const cutoff = new Date(now.getTime() - LEAD_RESPONSE_MINUTES * 60000);
+
+  const late = await Lead.find({
+    status: LEAD_STATUS.NEW, // never moved off "new" — the status check itself
+    assignedTo: { $ne: null },
+    contactAttempts: 0, // and no call or WhatsApp logged either
+    isDuplicate: false,
+    isTest: { $ne: true },
+    assignedAt: { $ne: null, $lte: cutoff },
+  })
+    .select('fullName branch status assignedTo assignedAt previousAssignees')
+    .limit(200);
+
+  const out = { late: late.length, moved: 0, parked: 0 };
+
+  for (const lead of late) {
+    const passes = lead.previousAssignees?.length ?? 0;
+
+    if (passes >= MAX_REASSIGNMENTS) {
+      // eslint-disable-next-line no-await-in-loop
+      await parkLead(lead);
+      out.parked += 1;
+      continue;
+    }
+
+    // eslint-disable-next-line no-await-in-loop
+    const moved = await handOverLateLead(lead);
+    if (moved) out.moved += 1;
+  }
+
+  if (out.moved > 0 || out.parked > 0) {
+    logger.info(`Late leads: ${out.moved} reassigned, ${out.parked} parked (of ${out.late})`);
+  }
+  return out;
+}
+
+/** Hand one late lead to the least-served agent in its branch. */
+async function handOverLateLead(lead) {
+  const branchId = lead.branch?._id ?? lead.branch;
+  const currentOwner = lead.assignedTo;
+
+  const { agents } = await findEligibleAgents(branchId);
+
+  // Never back to the agent who just sat on it, and never to anyone who has
+  // already had their turn with this lead.
+  const seen = new Set([String(currentOwner), ...(lead.previousAssignees ?? []).map(String)]);
+  const candidates = agents.filter((a) => !seen.has(String(a._id)));
+
+  if (candidates.length === 0) {
+    logger.warn(`Lead ${lead._id} is late but nobody else in the branch can take it`);
+    return false;
+  }
+
+  const next = await leastServedToday(candidates);
+
+  lead.previousAssignees.push(currentOwner);
+  lead.assignedTo = next._id;
+  lead.assignedAt = new Date();
+  lead.lastActivityAt = new Date();
+  await lead.save();
+
+  await Promise.all([
+    User.updateOne(
+      { _id: next._id },
+      { $inc: { openLeadsCount: 1, totalLeadsCount: 1 }, $set: { lastAssignedAt: new Date() } },
+    ),
+    User.updateOne({ _id: currentOwner }, { $inc: { openLeadsCount: -1 } }),
+    Assignment.create({
+      lead: lead._id,
+      branch: branchId,
+      assignedTo: next._id,
+      previousAssignee: currentOwner,
+      assignedBy: null,
+      strategy: DISTRIBUTION_STRATEGY.LEAST_LOADED,
+      eligibleAgents: candidates.map((a) => a._id),
+      eligibleCount: candidates.length,
+      reason: `late_reassignment: no status change within ${LEAD_RESPONSE_MINUTES} minutes`,
+      succeeded: true,
+    }),
+    Activity.log({
+      lead: lead._id,
+      branch: branchId,
+      type: ACTIVITY_TYPE.ASSIGNMENT,
+      fromUser: currentOwner,
+      toUser: next._id,
+      note: `Moved to ${next.name}: no status update within ${LEAD_RESPONSE_MINUTES} minutes`,
+      isSystem: true,
+    }),
+  ]);
+
+  notifyLeadReassigned({
+    fromAgentId: currentOwner,
+    toAgentId: next._id,
+    lead,
+    minutes: LEAD_RESPONSE_MINUTES,
+  });
+
+  emitTo([room.branch(String(branchId)), room.admins()], 'lead:assigned', {
+    leadId: String(lead._id),
+    agentId: String(next._id),
+    agentName: next.name,
+    reason: 'late',
+  });
+
+  return true;
+}
+
+/**
+ * Park a lead that has been round the team and come back untouched.
+ *
+ * It keeps its history — previousAssignees still names everyone who held it —
+ * so the leader opening it sees three agents and no contact attempt, which is
+ * the actual information they need.
+ */
+async function parkLead(lead) {
+  const branchId = lead.branch?._id ?? lead.branch;
+  const currentOwner = lead.assignedTo;
+
+  lead.previousAssignees.push(currentOwner);
+  lead.assignedTo = null;
+  lead.assignedAt = null;
+  lead.lastActivityAt = new Date();
+  await lead.save();
+
+  await Promise.all([
+    User.updateOne({ _id: currentOwner }, { $inc: { openLeadsCount: -1 } }),
+    Activity.log({
+      lead: lead._id,
+      branch: branchId,
+      type: ACTIVITY_TYPE.ASSIGNMENT,
+      fromUser: currentOwner,
+      toUser: null,
+      note: `Returned to the unassigned queue after ${MAX_REASSIGNMENTS} agents left it untouched`,
+      isSystem: true,
+    }),
+  ]);
+
+  const leaders = await escalationWatchers(lead);
+  notifyLeadUnhandled(leaders, lead, MAX_REASSIGNMENTS);
+
+  emitTo([room.branch(String(branchId)), room.admins()], 'lead:unassigned', {
+    leadId: String(lead._id),
+    reason: 'unhandled',
+  });
+
+  return true;
+}
+
+/**
+ * The agent served least today, counting leads taken away from them.
+ *
+ * Assignment rows record what each agent was *given*, which is the fair
+ * denominator; Lead.assignedTo only says what stuck.
+ */
+async function leastServedToday(candidates) {
+  const counts = await Assignment.aggregate([
+    {
+      $match: {
+        assignedTo: { $in: candidates.map((a) => a._id) },
+        succeeded: true,
+        createdAt: { $gte: startOfToday() },
+      },
+    },
+    { $group: { _id: '$assignedTo', n: { $sum: 1 } } },
+  ]);
+
+  const byAgent = new Map(counts.map((r) => [String(r._id), r.n]));
+
+  return [...candidates].sort((a, b) => {
+    const diff = (byAgent.get(String(a._id)) ?? 0) - (byAgent.get(String(b._id)) ?? 0);
+    if (diff !== 0) return diff;
+    // Tie: whoever has been waiting longest for a lead.
+    return new Date(a.lastAssignedAt ?? 0) - new Date(b.lastAssignedAt ?? 0);
+  })[0];
 }

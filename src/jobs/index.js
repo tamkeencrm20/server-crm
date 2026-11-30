@@ -6,7 +6,7 @@ import Lead from '../models/Lead.js';
 import Notification from '../models/Notification.js';
 import { TERMINAL_STATUSES, LEAD_STATUS, NOTIFICATION_TYPE, DEFAULT_TIMEZONE } from '../config/constants.js';
 import { notifyFollowUpDue, notifyLeadStale } from '../services/notification.service.js';
-import { distributeUnassigned } from '../services/distribution.service.js';
+import { distributeUnassigned, reassignLateLeads } from '../services/distribution.service.js';
 import { retryFailedEvents } from '../modules/meta/meta.routes.js';
 
 /**
@@ -106,6 +106,18 @@ async function retryFailedMetaEvents() {
   return result;
 }
 
+/**
+ * Every minute: move on the leads nobody answered.
+ *
+ * A minute is the right granularity for a ten-minute rule — on a five-minute
+ * schedule a "ten minute" deadline is really anywhere from ten to fifteen,
+ * and the agent who lost a lead at 14 minutes is right to call that arbitrary.
+ * The query is indexed and matches almost nothing most minutes.
+ */
+async function lateLeadSweep() {
+  return reassignLateLeads();
+}
+
 export function startJobs() {
   if (!env.ENABLE_CRON) {
     logger.warn('Scheduled jobs are disabled (ENABLE_CRON=false)');
@@ -117,10 +129,17 @@ export function startJobs() {
     cron.schedule('0 * * * *', () => staleLeadAlerts().catch((e) => logger.error('staleLeadAlerts failed', e)), tz),
     cron.schedule('*/10 * * * *', () => retryUnassigned().catch((e) => logger.error('retryUnassigned failed', e)), tz),
     cron.schedule('*/20 * * * *', () => retryFailedMetaEvents().catch((e) => logger.error('retryFailedMetaEvents failed', e)), tz),
+    cron.schedule('* * * * *', () => lateLeadSweep().catch((e) => logger.error('lateLeadSweep failed', e)), tz),
   ];
 
   logger.info(`Scheduled jobs started (${tasks.length}) on ${DEFAULT_TIMEZONE}`);
   return tasks;
 }
 
-export const jobs = { followUpReminders, staleLeadAlerts, retryUnassigned, retryFailedMetaEvents };
+export const jobs = {
+  followUpReminders,
+  staleLeadAlerts,
+  retryUnassigned,
+  retryFailedMetaEvents,
+  lateLeadSweep,
+};

@@ -2,10 +2,9 @@ import crypto from 'node:crypto';
 import env from '../config/env.js';
 import logger from '../utils/logger.js';
 import Branch from '../models/Branch.js';
-import Course from '../models/Course.js';
 import { AD_PLATFORM, LEAD_SOURCE, META_AUTH_ERROR_CODE } from '../config/constants.js';
 import { extractLeadIdentity, flattenAnswers, normalizeKey } from './leadFields.js';
-export { resolveBranch, resolveCourse, flattenAnswers as flattenFieldData } from './leadFields.js';
+export { resolveBranch, flattenAnswers as flattenFieldData } from './leadFields.js';
 
 /**
  * Everything that touches the Meta Lead Ads platform.

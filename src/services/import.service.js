@@ -16,13 +16,12 @@
  */
 import mongoose from 'mongoose';
 import Branch from '../models/Branch.js';
-import Course from '../models/Course.js';
 import User from '../models/User.js';
 import Assignment from '../models/Assignment.js';
 import Activity from '../models/Activity.js';
 import { ROLES, LEAD_SOURCE, IMPORT_ROW_STATUS, IMPORT_MAX_ROWS, ACTIVITY_TYPE } from '../config/constants.js';
 import { normalizePhone } from '../utils/phone.js';
-import { FIELD_ALIASES, readField } from './leadFields.js';
+import { FIELD_ALIASES, readFieldByAliases } from './leadFields.js';
 import { intakeLead } from './lead.service.js';
 import { badRequest, forbidden } from '../utils/errors.js';
 import { notifyLeadsImported } from './notification.service.js';
@@ -109,7 +108,6 @@ export async function importLeads(rows, { user, branch: requestedBranch, dryRun 
   }
 
   const target = await resolveImportTarget(user, requestedBranch);
-  const courses = await Course.find({ isActive: true }).select('code name').lean();
 
   // Phone numbers repeated inside the same file, so a sheet that lists someone
   // twice reports the second one rather than racing itself through intake.
@@ -127,8 +125,8 @@ export async function importLeads(rows, { user, branch: requestedBranch, dryRun 
     const rowNumber = i + 2;
     const flat = normaliseRow(rows[i]);
 
-    const fullName = readField(flat, IMPORT_ALIASES.fullName);
-    const rawPhone = readField(flat, IMPORT_ALIASES.phone);
+    const fullName = readFieldByAliases(flat, IMPORT_ALIASES.fullName);
+    const rawPhone = readFieldByAliases(flat, IMPORT_ALIASES.phone);
     const phone = normalizePhone(rawPhone);
 
     if (!fullName || fullName.length < 2) {
@@ -148,10 +146,9 @@ export async function importLeads(rows, { user, branch: requestedBranch, dryRun 
     }
     seen.add(phone);
 
-    const courseRaw = readField(flat, IMPORT_ALIASES.course);
-    const course = courseRaw ? matchCourse(courses, courseRaw) : null;
-    const email = readField(flat, IMPORT_ALIASES.email);
-    const note = readField(flat, IMPORT_ALIASES.note);
+    const courseRaw = readFieldByAliases(flat, IMPORT_ALIASES.course);
+    const email = readFieldByAliases(flat, IMPORT_ALIASES.email);
+    const note = readFieldByAliases(flat, IMPORT_ALIASES.note);
 
     if (dryRun) {
       results.push({ row: rowNumber, status: IMPORT_ROW_STATUS.CREATED, name: fullName, phone });
@@ -166,7 +163,6 @@ export async function importLeads(rows, { user, branch: requestedBranch, dryRun 
           phone,
           email: email || undefined,
           courseRaw: courseRaw || undefined,
-          course: course?._id,
           branch: target.branchId,
           source: LEAD_SOURCE.IMPORT,
           // An agent's own upload is stamped with their ownership here rather
@@ -221,7 +217,6 @@ export async function importLeads(rows, { user, branch: requestedBranch, dryRun 
             selfAssigned.push({
               lead: lead._id,
               branch: lead.branch,
-              course: lead.course,
               assignedTo: ownerId,
               assignedBy: user._id,
               strategy: 'manual',
@@ -284,18 +279,4 @@ async function settleOwnership({ assignedCounts, selfAssigned, uploader }) {
   );
 }
 
-/** Loose match of a free-text course cell against the catalogue. */
-function matchCourse(courses, raw) {
-  const needle = String(raw).trim().toLowerCase();
-  if (!needle) return null;
-  return (
-    courses.find((c) =>
-      [c.code, c.name?.ar, c.name?.en].filter(Boolean).some((label) => {
-        const l = String(label).toLowerCase();
-        return needle.includes(l) || l.includes(needle);
-      }),
-    ) ?? null
-  );
-}
-
-export const _testing = { normaliseRow, matchCourse, IMPORT_ALIASES };
+export const _testing = { normaliseRow, IMPORT_ALIASES };

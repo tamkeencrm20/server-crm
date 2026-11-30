@@ -1,7 +1,12 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import User from '../../models/User.js';
-import { authenticate, requireAdmin, requireLeader } from '../../middleware/auth.js';
+import {
+  authenticate,
+  requireAdmin,
+  requireLeader,
+  requireTeamManager,
+} from '../../middleware/auth.js';
 import { validate, q } from '../../middleware/validate.js';
 import { userScopeFilter } from '../../middleware/scope.js';
 import { ROLES, ROLE_VALUES, BRANCH_BOUND_ROLES } from '../../config/constants.js';
@@ -43,20 +48,60 @@ const updateSchema = createSchema
     isAvailable: z.boolean().optional(),
   });
 
+/** Roles each non-admin may create and manage, inside their own branch. */
+const MANAGEABLE_ROLES = Object.freeze({
+  // The administration asked for this explicitly: the media buyer staffs the
+  // sales side of the branch, team leaders included.
+  [ROLES.MEDIA_BUYER]: [ROLES.AGENT, ROLES.TEAM_LEADER],
+  [ROLES.TEAM_LEADER]: [ROLES.AGENT],
+});
+
 /**
- * A team leader may only touch sales agents inside their own branch.
+ * Whether `actor` may touch this existing account.
  *
- * Checked by exact role rather than by rank: a media buyer outranks nobody on
- * the sales team but is not part of it either, so a branch's team leader has
- * no business disabling the person who runs its ad accounts.
+ * Checked by exact role rather than by rank. A media buyer sits below a team
+ * leader in ROLE_RANK and may still create one, so rank would give the wrong
+ * answer in both directions; and nobody but an admin may touch an admin or
+ * another media buyer, which keeps the two people who could hand out
+ * privileges from quietly promoting each other.
  */
 function assertCanManage(actor, target) {
   if (actor.role === ROLES.ADMIN) return;
-  if (actor.role !== ROLES.TEAM_LEADER) throw forbidden('You cannot manage other users');
-  if (target.role !== ROLES.AGENT) throw forbidden('Team leaders can only manage sales agents');
+
+  const allowed = MANAGEABLE_ROLES[actor.role];
+  if (!allowed) throw forbidden('You cannot manage other users');
+
+  if (String(target._id) === String(actor._id)) {
+    throw forbidden('You cannot manage your own account from here');
+  }
+  if (!allowed.includes(target.role)) {
+    throw forbidden(`You can only manage: ${allowed.join(', ')}`);
+  }
 
   const own = String(actor.branch?._id ?? actor.branch);
   if (String(target.branch) !== own) throw forbidden('This user belongs to another branch');
+}
+
+/**
+ * Whether `actor` may create an account with these fields, and force the
+ * branch to their own.
+ *
+ * The branch is overwritten rather than validated: a request naming someone
+ * else's branch is far more likely to be a stale form than an attack, and
+ * either way the only branch a non-admin may staff is their own.
+ */
+function assertCanCreate(actor, fields) {
+  if (actor.role === ROLES.ADMIN) return;
+
+  const allowed = MANAGEABLE_ROLES[actor.role];
+  if (!allowed) throw forbidden('You cannot create users');
+  if (!allowed.includes(fields.role)) {
+    throw forbidden(`You can only create: ${allowed.join(', ')}`);
+  }
+
+  const own = actor.branch?._id ?? actor.branch;
+  if (!own) throw forbidden('Your account is not attached to a branch');
+  fields.branch = String(own);
 }
 
 // --- List ------------------------------------------------------------------
@@ -135,15 +180,12 @@ router.get(
 
 router.post(
   '/',
-  requireLeader,
+  requireTeamManager,
   validate(createSchema),
   asyncHandler(async (req, res) => {
     const { password, ...fields } = req.body;
 
-    if (req.user.role === ROLES.TEAM_LEADER) {
-      if (fields.role !== ROLES.AGENT) throw forbidden('Team leaders can only create sales agents');
-      fields.branch = String(req.user.branch?._id ?? req.user.branch);
-    }
+    assertCanCreate(req.user, fields);
 
     if (BRANCH_BOUND_ROLES.includes(fields.role) && !fields.branch) {
       throw badRequest('A branch is required for every role except admin');
@@ -162,7 +204,7 @@ router.post(
 
 router.patch(
   '/:id',
-  requireLeader,
+  requireTeamManager,
   validate(updateSchema),
   asyncHandler(async (req, res) => {
     const user = await User.findById(req.params.id);
@@ -200,7 +242,7 @@ router.patch(
 
 router.post(
   '/:id/reset-password',
-  requireLeader,
+  requireTeamManager,
   validate(z.object({ newPassword: z.string().min(8) })),
   asyncHandler(async (req, res) => {
     const user = await User.findById(req.params.id).select('+passwordHash');

@@ -19,7 +19,7 @@ import { validate } from '../../middleware/validate.js';
 import { asyncHandler, badRequest } from '../../utils/errors.js';
 import { intakeLead } from '../../services/lead.service.js';
 import { leadScopeFilter } from '../../middleware/scope.js';
-import { resolveBranch, resolveCourse } from '../../services/leadFields.js';
+import { resolveBranch } from '../../services/leadFields.js';
 import { PLATFORM_SOURCE } from '../../config/constants.js';
 
 /**
@@ -146,64 +146,6 @@ export function createPlatformRouter({ platform, signatureHeader, service, extra
       const result = await finishIntake(draft, `${label} replay ${req.params.leadId}`);
 
       res.json({ success: true, data: { leadId: result.lead._id, duplicate: result.duplicate } });
-    }),
-  );
-
-  /**
-   * Feed the pipeline a synthetic lead in the shape this network sends, so the
-   * whole chain can be exercised before the ad account is connected.
-   */
-  const simulateSchema = z.object({
-    fullName: z.string().trim().min(2),
-    phone: z.string().trim().min(6),
-    email: z.string().email().optional(),
-    course: z.string().trim().optional(),
-    branch: z.string().trim().optional(),
-    campaignName: z.string().trim().optional(),
-  });
-
-  router.post(
-    '/simulate-lead',
-    requireMediaBuyer,
-    validate(simulateSchema),
-    asyncHandler(async (req, res) => {
-      if (env.isProd) throw badRequest('Lead simulation is disabled in production');
-
-      const [branch, course] = await Promise.all([
-        resolveBranch(req.body.branch),
-        resolveCourse(req.body.course),
-      ]);
-
-      const result = await finishIntake(
-        {
-          fullName: req.body.fullName,
-          phone: req.body.phone,
-          email: req.body.email,
-          courseRaw: req.body.course,
-          branchRaw: req.body.branch,
-          course: course?._id,
-          branch: branch?._id,
-          source: PLATFORM_SOURCE[platform],
-          meta: {
-            network: platform,
-            leadgenId: `${platform}:sim_${Date.now()}`,
-            formName: 'Simulated form',
-            campaignName: req.body.campaignName || 'Simulated campaign',
-            createdTime: new Date(),
-          },
-        },
-        `${label} simulation`,
-      );
-
-      res.status(201).json({
-        success: true,
-        data: {
-          leadId: result.lead._id,
-          duplicate: result.duplicate,
-          assignedTo: result.assignment?.agent?.name ?? null,
-          reason: result.assignment?.reason ?? null,
-        },
-      });
     }),
   );
 

@@ -111,6 +111,21 @@ export const LEAD_SOURCE = Object.freeze({
 
 export const LEAD_SOURCE_VALUES = Object.values(LEAD_SOURCE);
 
+/**
+ * Which ad network a source belongs to, for the sources that have one.
+ *
+ * Facebook and Instagram are both Meta: they share an ads manager, a budget
+ * and a campaign, so reporting them as two networks would split every
+ * campaign in half. They stay separate as *sources* because the agent
+ * calling the person wants to know which app they came from.
+ */
+export const SOURCE_NETWORK = Object.freeze({
+  [LEAD_SOURCE.META_FACEBOOK]: 'meta',
+  [LEAD_SOURCE.META_INSTAGRAM]: 'meta',
+  [LEAD_SOURCE.TIKTOK]: 'tiktok',
+  [LEAD_SOURCE.SNAPCHAT]: 'snapchat',
+});
+
 /** Follow-up activity types recorded against a lead. */
 export const ACTIVITY_TYPE = Object.freeze({
   CALL: 'call',

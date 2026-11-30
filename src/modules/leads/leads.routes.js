@@ -11,6 +11,7 @@ import {
   ACTIVITY_TYPE,
   CALL_OUTCOME_VALUES,
   LEAD_SOURCE,
+  SOURCE_NETWORK,
   LEAD_SOURCE_VALUES,
   LEAD_STATUS_VALUES,
   LEAD_DATA_ISSUE_VALUES,
@@ -306,6 +307,9 @@ const createSchema = z.object({
   branch: objectId.optional(),
   courseRaw: z.string().trim().max(160).optional(),
   source: z.enum(LEAD_SOURCE_VALUES).default(LEAD_SOURCE.MANUAL),
+  // Someone entering an ad enquiry by hand can say which campaign it came
+  // from, so it lands in that campaign's figures rather than nowhere.
+  campaignName: z.string().trim().max(300).optional(),
   tags: z.array(z.string().trim()).default([]),
   note: z.string().trim().max(2000).optional(),
   autoAssign: z.boolean().default(true),
@@ -315,8 +319,16 @@ router.post(
   '/',
   validate(createSchema),
   asyncHandler(async (req, res) => {
-    const { note, autoAssign, ...draft } = req.body;
+    const { note, autoAssign, campaignName, ...draft } = req.body;
     if (!draft.email) delete draft.email;
+
+    // A hand-entered Facebook lead is still a Facebook lead. Without this the
+    // platform breakdown and the campaign pages, which both match on
+    // meta.network, would simply not see it.
+    const network = SOURCE_NETWORK[draft.source];
+    if (network) {
+      draft.meta = { network, ...(campaignName ? { campaignName } : {}) };
+    }
 
     // An agent entering a walk-in gets it in their own branch, assigned to them.
     if (req.user.role === ROLES.AGENT) {

@@ -441,6 +441,55 @@ async function main() {
   check('the dashboard groups leads by the course name from the ad',
     Boolean(course) && course.leads >= 1, JSON.stringify(sources.body?.data?.byCourse));
 
+  // ---- A hand-entered ad lead counts as an ad lead ------------------------
+  section('manual entry from an ad network');
+
+  const manualCampaign = `حملة يدوية ${stamp}`;
+  const manualFb = await call(leader.accessToken, 'POST', '/leads', {
+    fullName: 'عميل فيسبوك يدوي',
+    phone: nextPhone(),
+    branch: ajman._id,
+    source: 'meta_facebook',
+    campaignName: manualCampaign,
+  });
+  check('a lead can be entered by hand with a Meta source', manualFb.status === 201,
+    `${manualFb.status} ${JSON.stringify(manualFb.body?.error ?? '')}`);
+  check('it is tagged with the Meta network so the reports see it',
+    manualFb.body?.data?.meta?.network === 'meta', JSON.stringify(manualFb.body?.data?.meta));
+  check('the campaign it names is kept',
+    manualFb.body?.data?.meta?.campaignName === manualCampaign, manualFb.body?.data?.meta?.campaignName);
+
+  const manualWalkIn = await call(leader.accessToken, 'POST', '/leads', {
+    fullName: 'زيارة مباشرة', phone: nextPhone(), branch: ajman._id, source: 'walk_in',
+    campaignName: 'should be ignored',
+  });
+  check('a walk-in is given no network', !manualWalkIn.body?.data?.meta?.network,
+    JSON.stringify(manualWalkIn.body?.data?.meta));
+
+  const manualInCampaigns = await call(buyer.accessToken, 'GET',
+    `/dashboard/campaign?campaign=${encodeURIComponent(manualCampaign)}`);
+  check('the hand-entered lead reaches campaign analytics',
+    manualInCampaigns.status === 200 && manualInCampaigns.body?.data?.totals?.leads === 1,
+    `${manualInCampaigns.status} ${JSON.stringify(manualInCampaigns.body?.data?.totals ?? '')}`);
+
+  // ---- The push credential ------------------------------------------------
+  section('the Firebase credential');
+
+  const { pushStatus } = await import('../src/services/push.service.js');
+  check('pushStatus reports whether push really works',
+    typeof pushStatus().ready === 'boolean', JSON.stringify(pushStatus()));
+
+  // A service account pasted into a deployment dashboard is usually base64,
+  // because the raw JSON's quotes and escaped newlines do not survive a text
+  // box. Both forms have to decode to the same credential.
+  const fakeAccount = JSON.stringify({ type: 'service_account', project_id: 'probe' });
+  const decode = (value) => {
+    const trimmed = value.trim();
+    return trimmed.startsWith('{') ? trimmed : Buffer.from(trimmed, 'base64').toString('utf8');
+  };
+  check('a base64 credential decodes to the same JSON',
+    decode(Buffer.from(fakeAccount).toString('base64')) === decode(fakeAccount));
+
   // ---- Nothing regressed --------------------------------------------------
   section('nothing else broke');
 

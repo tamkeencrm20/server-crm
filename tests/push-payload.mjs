@@ -54,7 +54,7 @@ process.env.FIREBASE_SERVICE_ACCOUNT = JSON.stringify({
 });
 
 const { getMessaging } = await import('firebase-admin/messaging');
-const { pushToUsers, localize, absoluteLink } = await import('../src/services/push.service.js');
+const { pushToUsers, localize } = await import('../src/services/push.service.js');
 const { notify } = await import('../src/services/notification.service.js');
 const User = (await import('../src/models/User.js')).default;
 const Device = (await import('../src/models/Device.js')).default;
@@ -122,8 +122,13 @@ try {
 
   check('something was sent', sent.length > 0, `${sent.length} batches`);
 
-  const titles = sent.map((m) => m.notification?.title);
-  const bodies = sent.map((m) => m.notification?.body);
+  // Data-only: the text travels in `data`, so the Firebase worker has
+  // nothing to display and ours is the only thing that draws.
+  check('no notification block is sent, or the SDK draws a second one',
+    sent.every((m) => m.notification === undefined), JSON.stringify(sent.map((m) => m.notification)));
+
+  const titles = sent.map((m) => m.data?.title);
+  const bodies = sent.map((m) => m.data?.body);
 
   check('the title reaches Firebase as a string, never an object',
     titles.every((t) => typeof t === 'string'),
@@ -147,21 +152,27 @@ try {
   // ---- The link -----------------------------------------------------------
   section('The link a tap follows');
 
-  const links = sent.map((m) => m.webpush?.fcmOptions?.link);
-  check('is absolute, which is what FCM requires',
-    links.every((l) => /^https:\/\//.test(l)), JSON.stringify(links));
-  check('and still points at the lead',
-    links.every((l) => l.endsWith('/leads/6b0cd199e4d8b239686f3be3')), JSON.stringify(links));
+  const links = sent.map((m) => m.data?.link);
+  check('travels with the message, for our own worker to open',
+    links.every((l) => l === '/leads/6b0cd199e4d8b239686f3be3'), JSON.stringify(links));
 
-  check('a relative path is made absolute', absoluteLink('/leads/x').startsWith('https://'));
-  check('an absolute one is left alone', absoluteLink('https://x.test/y') === 'https://x.test/y');
+  // ---- Delivery ----------------------------------------------------------
+  section('How it is delivered');
 
-  // ---- The icons ----------------------------------------------------------
-  section('The icons it draws with');
+  check('urgency is high, so a sleeping phone is woken rather than batched',
+    sent.every((m) => m.webpush?.headers?.Urgency === 'high'),
+    JSON.stringify(sent.map((m) => m.webpush?.headers)));
+  check('it survives a night with the phone off',
+    sent.every((m) => Number(m.webpush?.headers?.TTL) >= 3600),
+    JSON.stringify(sent.map((m) => m.webpush?.headers?.TTL)));
+  check('no webpush.notification, which FCM would turn into a second draw',
+    sent.every((m) => m.webpush?.notification === undefined));
+  check('no native-app platform config on a browser token',
+    sent.every((m) => m.android === undefined && m.apns === undefined));
 
-  const icons = sent.flatMap((m) => [m.webpush?.notification?.icon, m.webpush?.notification?.badge]);
-  check('point at files that exist at the site root',
-    icons.every((i) => i === '/icon-192.png'), JSON.stringify(icons));
+  check('every data value is a string, as FCM requires',
+    sent.every((m) => Object.values(m.data).every((v) => typeof v === 'string')),
+    JSON.stringify(sent.map((m) => m.data)));
 
   // ---- Through the real notification path ---------------------------------
   section('The path a real lead takes');
@@ -179,10 +190,10 @@ try {
   });
 
   check('notify() sends a well-formed push',
-    sent.length === 1 && typeof sent[0]?.notification?.title === 'string',
-    JSON.stringify(sent[0]?.notification ?? null));
+    sent.length === 1 && typeof sent[0]?.data?.title === 'string',
+    JSON.stringify(sent[0]?.data ?? null));
   check('with the recipient’s own language',
-    sent[0]?.notification?.title === 'عميل جديد', sent[0]?.notification?.title);
+    sent[0]?.data?.title === 'عميل جديد', sent[0]?.data?.title);
 
   // ---- localize on its own ------------------------------------------------
   section('Choosing the language');

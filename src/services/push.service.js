@@ -201,39 +201,49 @@ export async function pushToUsers(userIds, { title, body, link, data = {} } = {}
  */
 async function sendBatch(fcm, tokens, { title, body, link, data }) {
 
-  // Data-only beneath the notification: the service worker reads these to
-  // decide where a tap should land, and they survive when the browser draws
-  // the notification itself.
+  /**
+   * Data-only, deliberately.
+   *
+   * A `notification` block here would be drawn by the Firebase service
+   * worker *and* passed to our own handler, which draws it again — two
+   * notifications for one lead, saved today only by both happening to carry
+   * the same tag. With the text in `data`, the SDK has nothing to display
+   * and our worker is the only thing that draws, with our icon, our
+   * right-to-left direction and our link.
+   *
+   * Everything in `data` must be a string: FCM rejects anything else, and
+   * the values arrive at the worker as strings regardless.
+   */
   const message = {
-    notification: { title, body },
     data: {
       ...Object.fromEntries(Object.entries(data).map(([k, v]) => [k, String(v ?? '')])),
+      title: String(title ?? ''),
+      body: String(body ?? ''),
       link: link ?? '/',
     },
     webpush: {
-      notification: {
-        // These live at the site root; there is no /icons/ directory, and a
-        // 404 here costs the notification its logo on every platform that
-        // bothers to fetch it.
-        icon: '/icon-192.png',
-        badge: '/icon-192.png',
-        // Replaces an earlier notification about the same lead instead of
-        // stacking five of them on the lock screen. Anything without a lead
-        // — a test, a system message — is left untagged so it can never
-        // silently replace something else.
-        tag: data.leadId ? `lead:${data.leadId}` : undefined,
-        // Shown even if an identical one is already on screen.
-        renotify: Boolean(data.leadId),
-        dir: 'rtl',
-        lang: 'ar',
-      },
-      // Absolute and https, which is what FCM requires here. A relative
-      // path is answered with invalid-argument — the same error that used
-      // to get the phone struck off the list for a fault of ours.
-      fcmOptions: { link: absoluteLink(link) },
+      /*
+       * Headers only. A `notification` here would be merged by FCM into a
+       * displayable notification, which is precisely what we are avoiding:
+       * the Firebase worker would draw it and then hand it to our handler to
+       * draw again. Our service worker sets the icon, the direction and the
+       * tag itself.
+       *
+       * Urgency high so a sleeping phone is woken rather than having this
+       * batched with whatever else is queued for it; a day's TTL so a phone
+       * that was off overnight still gets the lead in the morning, by which
+       * time anything older is the follow-up list's problem, not a push's.
+       */
+      headers: { Urgency: 'high', TTL: '86400' },
     },
-    android: { priority: 'high' },
-    apns: { payload: { aps: { sound: 'default' } } },
+    /*
+     * No android or apns block. Both configure delivery to tokens issued by
+     * a native app, and every registration here is a browser — the one place
+     * urgency matters for us is the webpush header above. An apns payload
+     * carrying a sound but no alert is also exactly the kind of thing FCM
+     * answers with invalid-argument, and this system has paid for that once.
+     * They belong here the day a native app registers, written for it.
+     */
   };
 
   try {
@@ -257,25 +267,6 @@ async function sendBatch(fcm, tokens, { title, body, link, data }) {
     logger.error('Push send failed', err);
     return { sent: 0, failed: tokens.length };
   }
-}
-
-/**
- * Pick the language, and insist on a string.
- *
- * Accepts either a plain string or the {ar, en} shape every notification in
- * this system is written in. Anything else would reach Firebase as an object
- * in a field that takes text, which it rejects outright — so it is caught
- * here, where the log can name the caller, rather than three layers away as
- * an invalid-argument against a token that did nothing wrong.
- */
-export function absoluteLink(link) {
-  const path = link && String(link).startsWith('/') ? link : '/';
-  if (link && /^https:\/\//i.test(link)) return link;
-
-  // The first https origin allowed to call this API is the site itself.
-  const origin = env.corsOrigins.find((o) => o.startsWith('https://'));
-  if (!origin) return undefined; // development: let FCM fall back to the SW
-  return `${origin.replace(/\/+$/, '')}${path}`;
 }
 
 export function localize(value, locale = 'ar') {

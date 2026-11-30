@@ -178,8 +178,12 @@ export async function pushToUsers(userIds, { title, body, link, data = {} } = {}
         icon: '/icons/icon-192.png',
         badge: '/icons/badge-72.png',
         // Replaces an earlier notification about the same lead instead of
-        // stacking five of them on the lock screen.
+        // stacking five of them on the lock screen. Anything without a lead
+        // — a test, a system message — is left untagged so it can never
+        // silently replace something else.
         tag: data.leadId ? `lead:${data.leadId}` : undefined,
+        // Shown even if an identical one is already on screen.
+        renotify: Boolean(data.leadId),
         dir: 'rtl',
         lang: 'ar',
       },

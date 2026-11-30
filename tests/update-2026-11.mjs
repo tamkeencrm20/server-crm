@@ -213,9 +213,14 @@ async function main() {
     if (state.assignedTo === null) break;
   }
   const parked = await Lead.findById(roundRobin._id).lean();
-  check('after the cap it is parked in the unassigned queue rather than circulating',
-    parked.assignedTo === null || (parked.previousAssignees ?? []).length >= everyone.length,
+  // Parked either because the cap was reached or because the branch ran out
+  // of agents who had not already had it. Both end the same way: back in the
+  // queue, with the leaders told.
+  check('a lead nobody answers ends up back in the unassigned queue',
+    parked.assignedTo === null,
     `owner=${parked.assignedTo} passes=${(parked.previousAssignees ?? []).length} agents=${everyone.length}`);
+  check('and it keeps the record of everyone who had it',
+    (parked.previousAssignees ?? []).length >= 2, String((parked.previousAssignees ?? []).length));
 
   // ---- 1. Notifications ---------------------------------------------------
   section('1 — who gets told');
@@ -321,6 +326,40 @@ async function main() {
 
   const crossBranch = await call(leader.accessToken, 'GET', `/dashboard/workload?branch=${dubai._id}`);
   check('a leader cannot aggregate another branch', crossBranch.status === 403, String(crossBranch.status));
+
+  // An admin narrowing to one branch. The id arrives as a string, and
+  // Mongoose casts it for find() but not inside an aggregation pipeline — so
+  // this used to empty every aggregated figure on the page while the plain
+  // counts beside them stayed right.
+  const allBranches = (await call(admin.accessToken, 'GET', '/dashboard/overview')).body?.data?.overview;
+  const ajmanOnly = (await call(admin.accessToken, 'GET', `/dashboard/overview?branch=${ajman._id}`)).body?.data?.overview;
+  const dubaiOnly = (await call(admin.accessToken, 'GET', `/dashboard/overview?branch=${dubai._id}`)).body?.data?.overview;
+
+  check('filtering by branch does not empty the dashboard',
+    ajmanOnly?.totalLeads > 0, `ajman total=${ajmanOnly?.totalLeads} of ${allBranches?.totalLeads}`);
+  check('each branch is a part of the whole, not the whole',
+    ajmanOnly?.totalLeads <= allBranches?.totalLeads,
+    `${ajmanOnly?.totalLeads} vs ${allBranches?.totalLeads}`);
+  // Not every lead has a branch — one whose form never said, and that the
+  // webhook could not resolve, waits in the queue belonging to neither. So
+  // the two branches account for everything except those.
+  const homeless = await db.collection('leads').countDocuments({
+    branch: null,
+    isDuplicate: false,
+    isTest: { $ne: true },
+  });
+  check('the two branches account for every lead that has one',
+    (ajmanOnly?.totalLeads ?? 0) + (dubaiOnly?.totalLeads ?? 0) + homeless === allBranches?.totalLeads,
+    `${ajmanOnly?.totalLeads} + ${dubaiOnly?.totalLeads} + ${homeless} != ${allBranches?.totalLeads}`);
+  check('the status breakdown is filtered too, not just the total',
+    (ajmanOnly?.byStatus?.new ?? 0) + (dubaiOnly?.byStatus?.new ?? 0) <= (allBranches?.byStatus?.new ?? 0) &&
+      (ajmanOnly?.byStatus?.new ?? 0) < (allBranches?.byStatus?.new ?? 0),
+    `${ajmanOnly?.byStatus?.new} + ${dubaiOnly?.byStatus?.new} vs ${allBranches?.byStatus?.new}`);
+
+  const ajmanSources = (await call(admin.accessToken, 'GET', `/dashboard/sources?branch=${ajman._id}`)).body?.data;
+  check('the source breakdown survives a branch filter',
+    Array.isArray(ajmanSources?.bySource) && ajmanSources.bySource.length > 0,
+    JSON.stringify(ajmanSources?.bySource));
 
   section('4 — the media buyer staffs the branch');
 

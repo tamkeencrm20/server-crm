@@ -437,8 +437,9 @@ export async function reassignLateLeads({ now = new Date() } = {}) {
     }
 
     // eslint-disable-next-line no-await-in-loop
-    const moved = await handOverLateLead(lead);
-    if (moved) out.moved += 1;
+    const outcome = await handOverLateLead(lead);
+    if (outcome === 'moved') out.moved += 1;
+    if (outcome === 'parked') out.parked += 1;
   }
 
   if (out.moved > 0 || out.parked > 0) {
@@ -447,7 +448,11 @@ export async function reassignLateLeads({ now = new Date() } = {}) {
   return out;
 }
 
-/** Hand one late lead to the least-served agent in its branch. */
+/**
+ * Hand one late lead to the least-served agent in its branch.
+ *
+ * @returns {Promise<'moved'|'parked'|'none'>}
+ */
 async function handOverLateLead(lead) {
   const branchId = lead.branch?._id ?? lead.branch;
   const currentOwner = lead.assignedTo;
@@ -460,8 +465,13 @@ async function handOverLateLead(lead) {
   const candidates = agents.filter((a) => !seen.has(String(a._id)));
 
   if (candidates.length === 0) {
-    logger.warn(`Lead ${lead._id} is late but nobody else in the branch can take it`);
-    return false;
+    // Everyone available has already had this lead, or nobody is on shift.
+    // Either way there is no one left to pass it to, which is the same place
+    // the cap leads to — so it goes back to the queue and the leaders hear
+    // about it, instead of sitting with the last agent indefinitely.
+    logger.warn(`Lead ${lead._id} is late and nobody else in the branch can take it; parking it`);
+    await parkLead(lead);
+    return 'parked';
   }
 
   const next = await leastServedToday(candidates);
@@ -515,7 +525,7 @@ async function handOverLateLead(lead) {
     reason: 'late',
   });
 
-  return true;
+  return 'moved';
 }
 
 /**

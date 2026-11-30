@@ -5,6 +5,7 @@ import { authenticate } from '../../middleware/auth.js';
 import { validate } from '../../middleware/validate.js';
 import { asyncHandler } from '../../utils/errors.js';
 import Device from '../../models/Device.js';
+import { DEFAULT_TIMEZONE } from '../../config/constants.js';
 import {
   pushConfigured,
   pushToUsers,
@@ -95,11 +96,23 @@ router.get(
 router.post(
   '/test',
   asyncHandler(async (req, res) => {
+    // The time is in the body on purpose. Two identical notifications in a
+    // row are hard to tell apart — the second one looks like the first one
+    // still sitting there — and a person testing twice has no way to know
+    // whether the new one arrived. It also gives every test its own tag, so
+    // nothing can collapse them into one.
+    const at = new Date().toLocaleTimeString('ar-AE', {
+      timeZone: DEFAULT_TIMEZONE,
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    });
+
     const result = await pushToUsers([req.user._id], {
       title: 'تمكين CRM',
-      body: 'الإشعارات تعمل. هذه رسالة تجريبية.',
+      body: `الإشعارات تعمل. رسالة تجريبية — ${at}`,
       link: '/',
-      data: { type: 'test' },
+      data: { type: 'test', sentAt: String(Date.now()) },
     });
 
     res.json({ success: true, data: result });

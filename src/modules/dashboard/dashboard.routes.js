@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import mongoose from 'mongoose';
 import { z } from 'zod';
 import { authenticate, requireBranchInsight } from '../../middleware/auth.js';
 import { validate, q } from '../../middleware/validate.js';
@@ -26,7 +27,13 @@ function scopeFor(user, requestedBranch) {
   const scope = leadScopeFilter(user);
   if (requestedBranch) {
     if (user.role !== ROLES.ADMIN) throw forbidden('You can only view your own branch');
-    scope.branch = requestedBranch;
+    // Cast it. Mongoose casts a string id for find() and countDocuments(),
+    // but an aggregation pipeline is handed to the driver untouched — so a
+    // string here matched nothing, and an admin picking a branch watched
+    // every aggregated figure drop to zero while the plain counts beside
+    // them stayed right. The scope a role produces is already an ObjectId,
+    // which is why only the admin's own filter was affected.
+    scope.branch = new mongoose.Types.ObjectId(String(requestedBranch));
   }
   return scope;
 }

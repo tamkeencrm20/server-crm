@@ -54,11 +54,12 @@ function normaliseRow(row) {
  * Decide which branch an import lands in, and whether the leads get
  * distributed or pinned to the uploader.
  *
- * @param {object} user            the uploader
- * @param {string} requestedBranch branch id from the request, admins only
+ * @param {object}  user            the uploader
+ * @param {string}  requestedBranch branch id from the request, admins only
+ * @param {boolean} [distribute=false] hand the rows straight to agents
  * @returns {Promise<{branchId: mongoose.Types.ObjectId, assignTo: ?object, autoAssign: boolean}>}
  */
-export async function resolveImportTarget(user, requestedBranch) {
+export async function resolveImportTarget(user, requestedBranch, distribute = false) {
   // An agent's import is their own book of business; it never enters the pool.
   if (user.role === ROLES.AGENT) {
     const own = user.branch?._id ?? user.branch;
@@ -74,7 +75,7 @@ export async function resolveImportTarget(user, requestedBranch) {
     if (!branch) throw badRequest('That branch does not exist');
     if (!branch.isActive) throw badRequest('That branch is deactivated');
 
-    return { branchId: branch._id, assignTo: null, autoAssign: true };
+    return { branchId: branch._id, assignTo: null, autoAssign: distribute };
   }
 
   // Team leader and media buyer: their own branch, no choice offered.
@@ -83,7 +84,7 @@ export async function resolveImportTarget(user, requestedBranch) {
   if (requestedBranch && String(requestedBranch) !== String(own)) {
     throw forbidden('You can only import into your own branch');
   }
-  return { branchId: own, assignTo: null, autoAssign: true };
+  return { branchId: own, assignTo: null, autoAssign: distribute };
 }
 
 /**
@@ -101,13 +102,16 @@ export async function resolveImportTarget(user, requestedBranch) {
  * @param {boolean}  [options.dryRun]  validate and report without writing
  * @returns {Promise<object>} per-row outcomes plus a summary
  */
-export async function importLeads(rows, { user, branch: requestedBranch, dryRun = false } = {}) {
+export async function importLeads(
+  rows,
+  { user, branch: requestedBranch, dryRun = false, distribute = false } = {},
+) {
   if (!Array.isArray(rows) || rows.length === 0) throw badRequest('The sheet has no rows');
   if (rows.length > IMPORT_MAX_ROWS) {
     throw badRequest(`That sheet has ${rows.length} rows; split it into files of ${IMPORT_MAX_ROWS} or fewer`);
   }
 
-  const target = await resolveImportTarget(user, requestedBranch);
+  const target = await resolveImportTarget(user, requestedBranch, distribute);
 
   // Phone numbers repeated inside the same file, so a sheet that lists someone
   // twice reports the second one rather than racing itself through intake.

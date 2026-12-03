@@ -112,6 +112,24 @@ export const LEAD_SOURCE = Object.freeze({
 export const LEAD_SOURCE_VALUES = Object.values(LEAD_SOURCE);
 
 /**
+ * Leads that arrive on their own, from an advert, while the person is still
+ * at their phone.
+ *
+ * Only these are worth a response clock. Someone who filled a form a minute
+ * ago is comparing centres right now, so ten minutes of silence loses them.
+ * A row from a spreadsheet is a backlog — the number may be months old, and
+ * moving it between agents because nobody rang within ten minutes creates
+ * churn without creating urgency.
+ */
+export const INBOUND_AD_SOURCES = Object.freeze([
+  LEAD_SOURCE.META_FACEBOOK,
+  LEAD_SOURCE.META_INSTAGRAM,
+  LEAD_SOURCE.TIKTOK,
+  LEAD_SOURCE.SNAPCHAT,
+  LEAD_SOURCE.WEBSITE,
+]);
+
+/**
  * Which ad network a source belongs to, for the sources that have one.
  *
  * Facebook and Instagram are both Meta: they share an ads manager, a budget

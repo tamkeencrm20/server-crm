@@ -12,6 +12,7 @@ import {
   LEAD_STATUS,
   LEAD_RESPONSE_MINUTES,
   MAX_REASSIGNMENTS,
+  INBOUND_AD_SOURCES,
 } from '../config/constants.js';
 import {
   notifyLeadAssigned,
@@ -176,10 +177,20 @@ export async function assignLead(lead, { force = false, notify = true, now = new
     return { assigned: false, reason: 'No branch on lead' };
   }
 
-  const branch = await Branch.findById(branchId).select('distributionStrategy isActive').lean();
+  const branch = await Branch.findById(branchId)
+    .select('distributionStrategy isActive distributionPaused')
+    .lean();
   if (!branch?.isActive) {
     await recordFailure(lead, 'Branch is inactive');
     return { assigned: false, reason: 'Branch inactive' };
+  }
+
+  // Paused by hand. The lead is still stored, still visible, still in the
+  // unassigned queue — it simply is not pushed at anyone until the leader
+  // turns the tap back on.
+  if (branch.distributionPaused) {
+    await recordFailure(lead, 'Distribution is paused for this branch');
+    return { assigned: false, reason: 'Distribution paused' };
   }
 
   if (branch.distributionStrategy === DISTRIBUTION_STRATEGY.MANUAL) {
@@ -411,14 +422,30 @@ export async function reassignLateLeads({ now = new Date() } = {}) {
   // lead from 01:00 onwards already overdue and shuffled at random.
   if (isQuietHours(now)) return { late: 0, moved: 0, parked: 0, paused: true };
 
+  // A branch that has paused distribution has paused this too. Taking a lead
+  // off an agent is the louder half of "distribution", and it is the half the
+  // switch was asked for: an agent who rang the customer but had not yet moved
+  // the status off "new" was losing the lead ten minutes in. One switch, both
+  // directions — otherwise pausing stops the quiet half and leaves the one
+  // that empties people's lists running every minute.
+  const pausedBranches = await Branch.find({ distributionPaused: true }).select('_id').lean();
+  const pausedIds = pausedBranches.map((b) => b._id);
+
   const cutoff = new Date(now.getTime() - LEAD_RESPONSE_MINUTES * 60000);
 
   const late = await Lead.find({
+    ...(pausedIds.length > 0 ? { branch: { $nin: pausedIds } } : {}),
     status: LEAD_STATUS.NEW, // never moved off "new" — the status check itself
     assignedTo: { $ne: null },
     contactAttempts: 0, // and no call or WhatsApp logged either
     isDuplicate: false,
     isTest: { $ne: true },
+    // Only leads that arrived on their own, from an advert. A spreadsheet row
+    // is a backlog, not someone waiting by the phone: three thousand imported
+    // numbers were all declared late ten minutes after upload and shuffled
+    // through every agent into the unassigned pile, which helped nobody and
+    // lost the owner trail for the lot.
+    source: { $in: INBOUND_AD_SOURCES },
     assignedAt: { $ne: null, $lte: cutoff },
   })
     .select('fullName branch status assignedTo assignedAt previousAssignees')

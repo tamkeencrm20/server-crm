@@ -83,6 +83,30 @@ router.get(
   }),
 );
 
+/**
+ * One salesperson's own page.
+ *
+ * Placed before any '/agents' route that could swallow it, and scoped like
+ * every other panel — a leader asking for someone outside their branch gets
+ * a 404, not a redacted page, because the existence of the person is itself
+ * something they were not shown.
+ */
+router.get(
+  '/agents/:id',
+  requireBranchInsight,
+  validate(rangeSchema, 'query'),
+  asyncHandler(async (req, res) => {
+    const p = q(req);
+    const data = await dash.getAgentDetail(
+      scopeFor(req.user, p.branch),
+      dash.resolveRange(p),
+      req.params.id,
+    );
+    if (!data) throw notFound('No such agent in your branch');
+    res.json({ success: true, data });
+  }),
+);
+
 router.get(
   '/sources',
   requireBranchInsight,

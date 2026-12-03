@@ -3,7 +3,12 @@ import { z } from 'zod';
 import Lead from '../../models/Lead.js';
 import Activity from '../../models/Activity.js';
 import Assignment from '../../models/Assignment.js';
-import { authenticate, requireLeader, requireBranchInsight } from '../../middleware/auth.js';
+import {
+  authenticate,
+  requireLeader,
+  requireBranchInsight,
+  requireTeamManager,
+} from '../../middleware/auth.js';
 import { validate, q } from '../../middleware/validate.js';
 import { leadScopeFilter, canAccessLead, canModifyLead, assertCanAssignWithin } from '../../middleware/scope.js';
 import {
@@ -230,6 +235,17 @@ const importSchema = z.object({
   rows: z.array(z.record(z.any())).min(1),
   branch: z.string().optional(),
   dryRun: z.boolean().optional(),
+  /**
+   * Hand the rows straight to agents, rather than parking them.
+   *
+   * Defaults to false, and the default is the point. A spreadsheet is a
+   * backlog, not a queue of people waiting by the phone: three thousand rows
+   * distributed at once buried every agent, and the response clock then
+   * declared the lot of them late and shuffled them into the unassigned pile.
+   * Parking by default leaves the leader to release them at a pace the team
+   * can answer.
+   */
+  distribute: z.boolean().optional().default(false),
 });
 
 router.post(
@@ -240,6 +256,7 @@ router.post(
       user: req.user,
       branch: req.body.branch,
       dryRun: req.body.dryRun === true,
+      distribute: req.body.distribute === true,
     });
     res.status(result.dryRun ? 200 : 201).json({ success: true, data: result });
   }),
@@ -472,10 +489,19 @@ router.post(
   }),
 );
 
-/** Drain the unassigned queue — after a branch comes back online, say. */
+/**
+ * Drain the unassigned queue — after a branch comes back online, say.
+ *
+ * The media buyer is here alongside the team leader, which is the one place
+ * they touch the pipeline. They are the ones who pause distribution, so they
+ * have to be the ones who can start it again: a buyer who can stop the tap but
+ * must find a team leader to open it will leave the queue standing. It only
+ * hands leads to the rotation — it chooses nobody, and it is pinned to their
+ * own branch below, same as a team leader's.
+ */
 router.post(
   '/distribute/unassigned',
-  requireLeader,
+  requireTeamManager,
   asyncHandler(async (req, res) => {
     const filter =
       req.user.role === ROLES.ADMIN ? {} : { branch: req.user.branch?._id ?? req.user.branch };

@@ -39,6 +39,36 @@ const rangeMatch = (scope, start, end) => ({ ...scope, isDuplicate: false, creat
  * as contacted — quietly, and in the direction that flatters the branch.
  */
 const CONTACTED = { $ne: [{ $ifNull: ['$firstContactedAt', null] }, null] };
+
+/**
+ * Turn grouped day buckets into one point per day across the whole range.
+ *
+ * Mongo returns only the days that had something. Charting those directly
+ * draws a line that skips quiet days, so a week with one busy Monday looks
+ * like steady work rather than one busy Monday.
+ */
+function fillDays(rows, start, end) {
+  const byDate = new Map(rows.map((r) => [r._id, r]));
+  const out = [];
+  for (let d = dayjs(start); !d.isAfter(dayjs(end), 'day'); d = d.add(1, 'day')) {
+    const key = d.format('YYYY-MM-DD');
+    const hit = byDate.get(key);
+    out.push({ date: key, leads: hit?.leads ?? 0, enrolled: hit?.enrolled ?? 0 });
+  }
+  return out;
+}
+
+/**
+ * Translate a lead scope into the matching filter for the User collection.
+ *
+ * A lead scope speaks of a lead's branch; the same restriction on a person
+ * is their own branch. Without this a team leader could open any agent's
+ * page by guessing an id — the leaderboard they are allowed to see widened
+ * one person at a time.
+ */
+function agentScope(scope) {
+  return scope?.branch ? { branch: scope.branch } : {};
+}
 const NOT_CONTACTED = { $eq: [{ $ifNull: ['$firstContactedAt', null] }, null] };
 
 /** A percentage, rounded to one place, guarding the division by zero. */
@@ -772,6 +802,174 @@ export async function getCampaignDetail(scope, range, { campaign, network }) {
         conversionRate: delta(totals.conversionRate, avg.conversionRate),
         untouchedRate: delta(totals.untouchedRate, avg.untouchedRate),
       },
+    },
+  };
+}
+
+/**
+ * Everything about one salesperson, for their own page.
+ *
+ * Separate from getAgentPerformance, which answers "who is doing well" for a
+ * whole team in one row each. This answers "how is this person doing" and so
+ * carries the series and breakdowns a single row has no space for.
+ *
+ * The scope is still applied: a team leader opening this for someone outside
+ * their branch gets nothing, rather than a leaderboard they were not meant
+ * to see widened one person at a time.
+ *
+ * @param {object} scope    the caller's visibility filter
+ * @param {object} range    { start, end }
+ * @param {string} agentId
+ */
+export async function getAgentDetail(scope, range, agentId) {
+  const id = new mongoose.Types.ObjectId(String(agentId));
+
+  const agent = await User.findOne({ _id: id, ...agentScope(scope) })
+    .select('name email role branch isActive isAvailable createdAt')
+    .populate('branch', 'name code')
+    .lean();
+  if (!agent) return null;
+
+  const owned = { ...rangeMatch(scope, range.start, range.end), assignedTo: id };
+
+  /*
+    What this person is behind on, as of now — deliberately not filtered by
+    the range above.
+
+    A manager opening this page is asking "what is sitting on their desk
+    today", and a lead that came in last month and still has nobody on it is
+    the most overdue thing they own, not the least. Scoping these to the
+    chosen period would hide exactly the oldest cases.
+  */
+  const now = new Date();
+  const lateCutoff = new Date(now.getTime() - LEAD_RESPONSE_MINUTES * 60000);
+
+  const lateMatch = {
+    assignedTo: id,
+    status: LEAD_STATUS.NEW,
+    contactAttempts: 0,
+    assignedAt: { $ne: null, $lte: lateCutoff },
+  };
+
+  const followUpMatch = {
+    assignedTo: id,
+    status: { $nin: TERMINAL_STATUSES },
+    nextFollowUpAt: { $ne: null, $lte: now },
+  };
+
+  const WAITING_FIELDS = 'fullName phone status source assignedAt nextFollowUpAt createdAt contactAttempts';
+
+  const [totals, daily, byStatus, bySource, lateLeads, followUpLeads, lateTotal, followUpTotal, openTotal] =
+    await Promise.all([
+    Lead.aggregate([
+      { $match: owned },
+      {
+        $group: {
+          _id: null,
+          leads: { $sum: 1 },
+          contacted: { $sum: { $cond: [CONTACTED, 1, 0] } },
+          enrolled: { $sum: { $cond: [{ $eq: ['$status', LEAD_STATUS.ENROLLED] }, 1, 0] } },
+          revenue: {
+            $sum: {
+              $cond: [{ $eq: ['$status', LEAD_STATUS.ENROLLED] }, { $ifNull: ['$dealValue', 0] }, 0],
+            },
+          },
+          avgResponseMinutes: {
+            $avg: {
+              $cond: [
+                CONTACTED,
+                { $divide: [{ $subtract: ['$firstContactedAt', '$createdAt'] }, 60000] },
+                null,
+              ],
+            },
+          },
+        },
+      },
+    ]),
+
+    // One point per day, zero-filled, so a quiet week reads as a flat line
+    // rather than a chart that silently skips the days nobody worked.
+    Lead.aggregate([
+      { $match: owned },
+      {
+        $group: {
+          _id: { $dateToString: { format: '%Y-%m-%d', date: '$createdAt', timezone: DEFAULT_TIMEZONE } },
+          leads: { $sum: 1 },
+          enrolled: { $sum: { $cond: [{ $eq: ['$status', LEAD_STATUS.ENROLLED] }, 1, 0] } },
+        },
+      },
+      { $sort: { _id: 1 } },
+    ]),
+
+    Lead.aggregate([{ $match: owned }, { $group: { _id: '$status', n: { $sum: 1 } } }]),
+
+    Lead.aggregate([
+      { $match: owned },
+      {
+        $group: {
+          _id: '$source',
+          leads: { $sum: 1 },
+          enrolled: { $sum: { $cond: [{ $eq: ['$status', LEAD_STATUS.ENROLLED] }, 1, 0] } },
+        },
+      },
+      { $sort: { leads: -1 } },
+    ]),
+
+    // Oldest first in both lists: the one that has been waiting longest is
+    // the one to call first, and it is the one a page capped at 25 rows
+    // would otherwise push off the bottom.
+    Lead.find(lateMatch).sort({ assignedAt: 1 }).limit(25).select(WAITING_FIELDS).lean(),
+    Lead.find(followUpMatch).sort({ nextFollowUpAt: 1 }).limit(25).select(WAITING_FIELDS).lean(),
+
+    // The true totals, so a capped list never understates the problem.
+    Lead.countDocuments(lateMatch),
+    Lead.countDocuments(followUpMatch),
+    Lead.countDocuments({ assignedTo: id, status: { $nin: TERMINAL_STATUSES } }),
+  ]);
+
+  const t = totals[0] ?? {};
+  const series = fillDays(daily, range.start, range.end);
+
+  return {
+    agent: {
+      _id: agent._id,
+      name: agent.name,
+      email: agent.email,
+      role: agent.role,
+      branch: agent.branch,
+      isActive: agent.isActive,
+      isAvailable: agent.isAvailable,
+      joinedAt: agent.createdAt,
+    },
+    totals: {
+      leads: t.leads ?? 0,
+      contacted: t.contacted ?? 0,
+      enrolled: t.enrolled ?? 0,
+      revenue: t.revenue ?? 0,
+      // Of the leads they were given, how many enrolled. The number the
+      // whole page exists to explain.
+      conversion: t.leads ? Math.round(((t.enrolled ?? 0) / t.leads) * 1000) / 10 : 0,
+      avgResponseMinutes: Math.round(t.avgResponseMinutes ?? 0),
+    },
+    series,
+    byStatus: Object.fromEntries(byStatus.map((r) => [r._id, r.n])),
+    bySource: bySource.map((r) => ({ source: r._id, leads: r.leads, enrolled: r.enrolled })),
+
+    /*
+      The backlog, as it stands now. `counts` are the real totals and the
+      arrays are the first 25 of each — the page says so rather than quietly
+      showing a short list, because "three late" and "three hundred late"
+      call for very different conversations.
+    */
+    waiting: {
+      counts: {
+        late: lateTotal,
+        followUps: followUpTotal,
+        open: openTotal,
+        responseMinutes: LEAD_RESPONSE_MINUTES,
+      },
+      late: lateLeads,
+      followUps: followUpLeads,
     },
   };
 }

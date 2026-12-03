@@ -3,10 +3,11 @@ import { z } from 'zod';
 import Branch from '../../models/Branch.js';
 import User from '../../models/User.js';
 import Lead from '../../models/Lead.js';
-import { authenticate, requireAdmin } from '../../middleware/auth.js';
+import { authenticate, requireAdmin, requireMediaBuyer } from '../../middleware/auth.js';
 import { validate } from '../../middleware/validate.js';
 import { ROLES, DISTRIBUTION_STRATEGY_VALUES, TERMINAL_STATUSES } from '../../config/constants.js';
-import { asyncHandler, notFound, conflict } from '../../utils/errors.js';
+import { asyncHandler, notFound, conflict, forbidden } from '../../utils/errors.js';
+import logger from '../../utils/logger.js';
 
 const router = Router();
 router.use(authenticate);
@@ -102,6 +103,56 @@ router.delete(
     const branch = await Branch.findByIdAndUpdate(req.params.id, { isActive: false }, { new: true });
     if (!branch) throw notFound('Branch not found');
     res.json({ success: true, data: { message: 'Branch deactivated', branch } });
+  }),
+);
+
+/**
+ * Pause or resume handing this branch's leads to agents.
+ *
+ * The media buyer and the admin, and nobody else. The buyer is the one who
+ * turns the traffic on and therefore the one who knows a flood is coming;
+ * they can close the tap in the same minute they open the campaign. A team
+ * leader is deliberately left out — they manage the people receiving the
+ * leads, not the supply, and two hands on the same valve is how it ends up
+ * paused with nobody sure who did it.
+ *
+ * Nothing stops arriving while paused — leads are stored and queued as
+ * normal, they are simply not pushed at anyone.
+ */
+router.patch(
+  '/:id/distribution',
+  requireMediaBuyer,
+  validate(z.object({ paused: z.boolean() })),
+  asyncHandler(async (req, res) => {
+    const branch = await Branch.findById(req.params.id).select('_id name distributionPaused');
+    if (!branch) throw notFound('Branch not found');
+
+    // An admin may pause any branch; a media buyer only their own.
+    if (req.user.role !== ROLES.ADMIN) {
+      const own = req.user.branch?._id ?? req.user.branch;
+      if (!own || String(own) !== String(branch._id)) {
+        throw forbidden('You can only pause distribution for your own branch');
+      }
+    }
+
+    const { paused } = req.body;
+    branch.distributionPaused = paused;
+    branch.distributionPausedAt = paused ? new Date() : undefined;
+    branch.distributionPausedBy = paused ? req.user._id : undefined;
+    await branch.save();
+
+    logger.info(
+      `Distribution ${paused ? 'paused' : 'resumed'} for ${branch.name?.en ?? branch._id} by ${req.user.name}`,
+    );
+
+    res.json({
+      success: true,
+      data: {
+        branch: branch._id,
+        distributionPaused: branch.distributionPaused,
+        distributionPausedAt: branch.distributionPausedAt ?? null,
+      },
+    });
   }),
 );
 

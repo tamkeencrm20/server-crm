@@ -20,9 +20,14 @@ const assignmentSchema = new mongoose.Schema(
     cursorKey: { type: String },
     cursorSeq: { type: Number },
 
-    // Snapshot of who was eligible at decision time, so a later roster change
-    // does not make the audit trail unreadable.
-    eligibleAgents: [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }],
+    // How many agents were in the running at decision time, so a later roster
+    // change does not make the audit trail unreadable.
+    //
+    // The full list of ids used to be stored beside this. Nothing ever read
+    // it — not a report, not a screen, not a test — and at one id per agent
+    // per assignment it was most of the weight of a collection that grows
+    // with every lead that moves. The count is what the trail is actually
+    // read for.
     eligibleCount: { type: Number },
 
     // Human-readable explanation, e.g. "round_robin: seq 37 % 5 agents".

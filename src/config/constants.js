@@ -282,3 +282,21 @@ export const LEAD_RESPONSE_MINUTES = 10;
  * deciding rather than a loop continuing.
  */
 export const MAX_REASSIGNMENTS = 3;
+
+/**
+ * How long a bell notification is kept, and how many any one person keeps.
+ *
+ * Nothing about delivery changes: the socket still fires live, the push still
+ * reaches the phone, and the bell still shows everything from the last three
+ * weeks. This is only how long the record of it survives afterwards.
+ *
+ * Three weeks because nobody has ever scrolled a notification list back
+ * further; the lead itself, its activity log and its assignment trail are the
+ * permanent record, and none of them are touched by this. The per-person cap
+ * is the same idea from the other end — an agent who received four hundred in
+ * one afternoon reads the recent few and the rest are noise with a storage
+ * bill. One such afternoon left a hundred and eighty-five thousand rows
+ * behind, two thirds of the whole database, against six thousand customers.
+ */
+export const NOTIFICATION_KEEP_DAYS = 21;
+export const NOTIFICATION_KEEP_PER_USER = 200;

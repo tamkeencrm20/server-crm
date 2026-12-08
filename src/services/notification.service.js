@@ -1,5 +1,9 @@
 import Notification from '../models/Notification.js';
-import { NOTIFICATION_TYPE } from '../config/constants.js';
+import {
+  NOTIFICATION_TYPE,
+  NOTIFICATION_KEEP_DAYS,
+  NOTIFICATION_KEEP_PER_USER,
+} from '../config/constants.js';
 import { emitTo, room } from './realtime.js';
 import { pushToUsers } from './push.service.js';
 import logger from '../utils/logger.js';
@@ -214,4 +218,62 @@ export function notifyLeadUnhandled(recipientIds, lead, attempts) {
     lead: lead._id,
     link: `/leads/${lead._id}`,
   });
+}
+
+// ---------------------------------------------------------------- upkeep --
+
+/** Delete in batches: one deleteMany over a hundred thousand rows is a long
+ *  write on a small cluster, and the first run has that much to clear. */
+async function deleteInBatches(filter, batch = 2000) {
+  let removed = 0;
+  for (;;) {
+    // eslint-disable-next-line no-await-in-loop
+    const ids = await Notification.find(filter).select('_id').limit(batch).lean();
+    if (ids.length === 0) return removed;
+    // eslint-disable-next-line no-await-in-loop
+    const { deletedCount } = await Notification.deleteMany({ _id: { $in: ids.map((d) => d._id) } });
+    removed += deletedCount ?? 0;
+    if (ids.length < batch) return removed;
+  }
+}
+
+/**
+ * Keep the bell to what anyone would actually read.
+ *
+ * Two rules, both about age and volume only — never about type, never about
+ * whether something was read. A notification behaves exactly as it always
+ * has for the whole time anyone would look at it; this decides when the row
+ * stops being worth storing.
+ *
+ *   1. Older than NOTIFICATION_KEEP_DAYS, for everyone.
+ *   2. Beyond NOTIFICATION_KEEP_PER_USER for one person, newest kept.
+ *
+ * The schema also carries a sixty-day TTL index. It stays as a backstop: an
+ * index's expiry cannot be changed by redeploying the schema, and a second
+ * safety net costs nothing. This job is the policy that actually bites.
+ */
+export async function trimNotifications() {
+  const cutoff = new Date(Date.now() - NOTIFICATION_KEEP_DAYS * 24 * 60 * 60 * 1000);
+  const byAge = await deleteInBatches({ createdAt: { $lt: cutoff } });
+
+  let byCount = 0;
+  const users = await Notification.distinct('user');
+
+  for (const user of users) {
+    // The timestamp of the Nth newest: everything at or past it goes. One
+    // indexed lookup per person rather than reading their whole list.
+    // eslint-disable-next-line no-await-in-loop
+    const edge = await Notification.find({ user })
+      .sort({ createdAt: -1 })
+      .skip(NOTIFICATION_KEEP_PER_USER)
+      .limit(1)
+      .select('createdAt')
+      .lean();
+
+    if (edge.length === 0) continue;
+    // eslint-disable-next-line no-await-in-loop
+    byCount += await deleteInBatches({ user, createdAt: { $lte: edge[0].createdAt } });
+  }
+
+  return { byAge, byCount, total: byAge + byCount };
 }

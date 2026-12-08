@@ -5,7 +5,12 @@ import logger from '../utils/logger.js';
 import Lead from '../models/Lead.js';
 import Notification from '../models/Notification.js';
 import { TERMINAL_STATUSES, LEAD_STATUS, NOTIFICATION_TYPE, DEFAULT_TIMEZONE } from '../config/constants.js';
-import { notifyFollowUpDue, notifyLeadStale } from '../services/notification.service.js';
+import {
+  notifyFollowUpDue,
+  notifyLeadStale,
+  trimNotifications,
+} from '../services/notification.service.js';
+import Assignment from '../models/Assignment.js';
 import { distributeUnassigned, reassignLateLeads } from '../services/distribution.service.js';
 import { retryFailedEvents } from '../modules/meta/meta.routes.js';
 
@@ -118,6 +123,38 @@ async function lateLeadSweep() {
   return reassignLateLeads();
 }
 
+/**
+ * Nightly, at an hour nobody is working: housekeeping.
+ *
+ * Delivery is untouched — this runs long after the notification was shown,
+ * socketed and pushed. It only decides how much of the record is kept, and
+ * clears the stored list of eligible agents from old assignment rows, a field
+ * nothing reads. Both are about weight, not behaviour.
+ */
+async function nightlyUpkeep() {
+  const trimmed = await trimNotifications();
+  if (trimmed.total > 0) {
+    logger.info(
+      `Notifications trimmed: ${trimmed.byAge} past their keep-by, ${trimmed.byCount} over the per-person cap`,
+    );
+  }
+
+  // Rows written before the field was dropped from the model. After the first
+  // night this matches nothing and costs one count.
+  //
+  // Through the driver, not the model: Mongoose strips a path the schema no
+  // longer declares, so the $unset silently did nothing while timestamps kept
+  // the update non-empty — every row reported as modified, every night, with
+  // the field still on every one of them.
+  const { modifiedCount } = await Assignment.collection.updateMany(
+    { eligibleAgents: { $exists: true } },
+    { $unset: { eligibleAgents: '' } },
+  );
+  if (modifiedCount > 0) logger.info(`Assignment rows slimmed: ${modifiedCount}`);
+
+  return { ...trimmed, assignmentsSlimmed: modifiedCount };
+}
+
 export function startJobs() {
   if (!env.ENABLE_CRON) {
     logger.warn('Scheduled jobs are disabled (ENABLE_CRON=false)');
@@ -130,7 +167,17 @@ export function startJobs() {
     cron.schedule('*/10 * * * *', () => retryUnassigned().catch((e) => logger.error('retryUnassigned failed', e)), tz),
     cron.schedule('*/20 * * * *', () => retryFailedMetaEvents().catch((e) => logger.error('retryFailedMetaEvents failed', e)), tz),
     cron.schedule('* * * * *', () => lateLeadSweep().catch((e) => logger.error('lateLeadSweep failed', e)), tz),
+    cron.schedule('30 3 * * *', () => nightlyUpkeep().catch((e) => logger.error('nightlyUpkeep failed', e)), tz),
   ];
+
+  // Once shortly after boot as well, not only at half three. A deploy that
+  // fixes a backlog should not leave it sitting for another day, and after
+  // the first pass there is nothing left to find: the queries are indexed and
+  // match nothing, so a restart costs a few milliseconds. Delayed so it does
+  // not compete with the first requests after a release.
+  setTimeout(() => {
+    nightlyUpkeep().catch((e) => logger.error('nightlyUpkeep failed on start-up', e));
+  }, 2 * 60 * 1000).unref();
 
   logger.info(`Scheduled jobs started (${tasks.length}) on ${DEFAULT_TIMEZONE}`);
   return tasks;
@@ -142,4 +189,5 @@ export const jobs = {
   retryUnassigned,
   retryFailedMetaEvents,
   lateLeadSweep,
+  nightlyUpkeep,
 };

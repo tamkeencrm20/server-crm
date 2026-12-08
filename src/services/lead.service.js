@@ -133,7 +133,14 @@ export async function intakeLead(draft, { autoAssign = true, createdBy, throwOnD
   // The agent was told directly by assignLead. Everyone else who watches the
   // branch — its leaders, its media buyer, the admins — is copied in here,
   // once, rather than each of them polling a list they are not looking at.
-  if (deliverable) {
+  //
+  // `notify` silences both halves, not just the agent's. It used to apply
+  // only to assignLead, so a spreadsheet of three thousand rows wrote three
+  // thousand bell items for every manager, media buyer and admin in the
+  // branch — the single largest thing in the database by the time anyone
+  // looked. A bulk import sends one summary per agent instead; see
+  // import.service.js.
+  if (deliverable && notify) {
     leadWatchers(lead, assignment?.agent?._id)
       .then((ids) => notifyLeadArrived(ids, lead, assignment?.agent?.name))
       .catch((err) => logger.error('Could not notify the branch about a new lead', err));

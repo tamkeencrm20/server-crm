@@ -49,9 +49,20 @@ const schema = z.object({
   META_PAGE_BRANCHES: z.string().optional(),
 
   // TikTok Lead Generation — optional until the Business account is wired up.
+  TIKTOK_APP_ID: z.string().optional(),
   TIKTOK_APP_SECRET: z.string().optional(),
+  /**
+   * Ours to invent, not TikTok's. TikTok never calls the webhook to verify it —
+   * the subscription is created by an API call carrying the app secret. This
+   * only guards the GET route an operator uses to confirm the URL is reachable.
+   */
   TIKTOK_VERIFY_TOKEN: z.string().optional(),
   TIKTOK_ACCESS_TOKEN: z.string().optional(),
+  /**
+   * The ad account the Instant Forms live under. Needed because TikTok's lead
+   * pull is scoped to an advertiser and a form: there is no fetch-by-lead-id.
+   */
+  TIKTOK_ADVERTISER_ID: z.string().optional(),
   TIKTOK_API_VERSION: z.string().default('v1.3'),
 
   // Snapchat Lead Generation — optional until the Ads account is wired up.
@@ -150,7 +161,9 @@ export const env = Object.freeze({
   metaPageTokens: jsonMap(raw.META_PAGE_TOKENS, 'META_PAGE_TOKENS'),
   metaPageBranches: jsonMap(raw.META_PAGE_BRANCHES, 'META_PAGE_BRANCHES'),
   metaConfigured: Boolean(metaSecrets(raw).length > 0 && raw.META_VERIFY_TOKEN),
-  tiktokConfigured: Boolean(raw.TIKTOK_APP_SECRET && raw.TIKTOK_VERIFY_TOKEN),
+  // The app secret alone decides whether TikTok deliveries can be trusted;
+  // the verify token guards a route TikTok never calls, so it is not required.
+  tiktokConfigured: Boolean(raw.TIKTOK_APP_SECRET),
   snapchatConfigured: Boolean(raw.SNAPCHAT_APP_SECRET && raw.SNAPCHAT_VERIFY_TOKEN),
 });
 

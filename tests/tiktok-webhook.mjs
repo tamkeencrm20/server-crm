@@ -1,0 +1,193 @@
+/**
+ * TikTok Lead Generation, against the payload TikTok actually sends.
+ *
+ * The integration was written to a guess: a `data` array of objects carrying
+ * `lead_id` and `field_data`, signed into `x-tt-signature`. The published
+ * specification is none of those. TikTok sends a Meta-shaped envelope —
+ * `{ object: 1, entry: [...], time }` — with the answers inline under
+ * `entry[].changes` as `{ field, value }` pairs, and signs it with HMAC-SHA256
+ * into `X-Open-Signature`. Every one of those differences silently drops the
+ * lead rather than failing loudly, which is the worst way for an intake to be
+ * wrong: the ad spends, the form submits, and nothing arrives.
+ *
+ *   node tests/tiktok-webhook.mjs
+ *
+ * Reads nothing and writes nothing. Mongo is connected only because resolving a
+ * branch name goes through the Branch model; no document is created.
+ */
+import crypto from 'node:crypto';
+import mongoose from 'mongoose';
+
+const MONGO = process.env.MONGO_URI ?? 'mongodb://127.0.0.1:27017/tamkeen_crm';
+const SECRET = 'test-app-secret-not-a-real-one';
+
+process.env.TIKTOK_APP_SECRET = SECRET;
+process.env.TIKTOK_ADVERTISER_ID = '7000000000000000000';
+
+let passed = 0; const failures = [];
+const check = (name, ok, detail = '') => {
+  if (ok) { passed += 1; console.log(`  \x1b[32m✓\x1b[0m ${name}`); }
+  else { failures.push(name); console.log(`  \x1b[31m✗\x1b[0m ${name}${detail ? ` — ${detail}` : ''}`); }
+};
+
+await mongoose.connect(MONGO);
+await import('../src/models/Branch.js');
+
+const { verifySignature, mapLeadToDraft, parseBody } = await import('../src/services/tiktok.service.js');
+const { extractTikTokDeliveries } = await import('../src/modules/platforms/index.js');
+
+// ---------------------------------------------------------------------------
+// The payload, copied from TikTok's "Subscribe to leads" sample with Tamkeen's
+// own questions in place of the generic ones.
+// ---------------------------------------------------------------------------
+
+const payload = {
+  object: 1,
+  entry: [
+    {
+      id: '7510000000000000001',
+      page_id: '1790000000000000001',
+      page_name: 'استفسار الدورات - دبي',
+      campaign_id: 1800000000000000001,
+      campaign_name: 'Tamkeen - Lead Gen - Dec',
+      adgroup_id: 1810000000000000001,
+      adgroup_name: 'UAE 25-45',
+      ad_id: 1820000000000000001,
+      ad_name: 'Reel A',
+      create_time: 1765000000,
+      changes: [
+        { field: 'name', value: 'سارة المنصوري' },
+        { field: 'phone_number', value: '٠٥٥١٢٣٤٥٦٧' },
+        { field: 'email', value: 'sara@example.com' },
+        { field: 'الدورة', value: 'إدارة المشاريع' },
+        { field: 'الفرع', value: 'دبي' },
+      ],
+      advertiser_id: '7000000000000000000',
+      advertiser_name: 'Tamkeen Training Center',
+      library_id: 0,
+      lead_source: 'INSTANT_FORM',
+    },
+  ],
+  time: 1765000060,
+};
+
+console.log('\nSignature — X-Open-Signature, HMAC-SHA256 over the payload');
+
+const rawAscii = Buffer.from(JSON.stringify(payload)); // Arabic escaped by JSON? no — literal
+const escapedBody = JSON.stringify(payload).replace(/[\u0080-￿]/g, (c) =>
+  `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
+
+const hmac = (s) => crypto.createHmac('sha256', SECRET).update(s).digest('hex');
+
+check('accepts a digest over the raw bytes', verifySignature(rawAscii, hmac(rawAscii)));
+check(
+  'accepts a digest over the unicode-escaped payload, as TikTok documents',
+  verifySignature(rawAscii, hmac(escapedBody)),
+  'Arabic answers make raw and escaped differ, and TikTok signs the escaped form',
+);
+check('accepts a sha256= prefixed digest', verifySignature(rawAscii, `sha256=${hmac(rawAscii)}`));
+check('rejects a wrong digest', verifySignature(rawAscii, hmac('something else')) === false);
+check('rejects a missing header', verifySignature(rawAscii, undefined) === false);
+check(
+  'rejects a digest made with another secret',
+  verifySignature(rawAscii, crypto.createHmac('sha256', 'wrong').update(rawAscii).digest('hex')) === false,
+);
+
+console.log('\nLong ids survive the parse');
+
+// What TikTok puts on the wire: ids as bare numbers, nineteen digits long.
+const onTheWire = `{"object":1,"time":1765000060,"entry":[{"id":7510000000000000001,
+  "page_id":1790000000000000001,"advertiser_id":7000000000000000000,
+  "create_time":1765000000,
+  "changes":[{"field":"phone_number","value":"0551234567"},
+             {"field":"name","value":"Sara"}]}]}`;
+
+const mangled = JSON.parse(onTheWire);
+check(
+  'express.json alone would corrupt the lead id (the bug being guarded)',
+  String(mangled.entry[0].id) === '7510000000000000000',
+  String(mangled.entry[0].id),
+);
+
+const reparsed = parseBody(Buffer.from(onTheWire), mangled);
+check('parseBody keeps the lead id exact', reparsed.entry[0].id === '7510000000000000001', String(reparsed.entry[0].id));
+check('parseBody keeps the page id exact', reparsed.entry[0].page_id === '1790000000000000001');
+check('parseBody leaves short numbers as numbers', reparsed.entry[0].create_time === 1765000000);
+check('parseBody leaves object alone', reparsed.object === 1);
+check(
+  'parseBody does not touch digits inside a string',
+  reparsed.entry[0].changes[0].value === '0551234567',
+  reparsed.entry[0].changes[0].value,
+);
+check(
+  'two leads one digit apart stay distinct',
+  parseBody(Buffer.from('{"a":7510000000000000001,"b":7510000000000000002}'), {}).a !==
+    parseBody(Buffer.from('{"a":7510000000000000001,"b":7510000000000000002}'), {}).b,
+);
+check('parseBody falls back when the body is not JSON', parseBody(Buffer.from('not json'), { ok: 1 }).ok === 1);
+
+console.log('\nEnvelope — entry[], not data[]');
+
+const deliveries = extractTikTokDeliveries(payload);
+check('finds exactly one delivery', deliveries.length === 1, `got ${deliveries.length}`);
+check('reads the lead id from entry[].id', deliveries[0]?.leadId === '7510000000000000001', deliveries[0]?.leadId);
+check('carries the page id for the fallback pull', String(deliveries[0]?.envelope?.pageId) === '1790000000000000001');
+check('carries the advertiser id', String(deliveries[0]?.envelope?.advertiserId) === '7000000000000000000');
+check('drops a non-lead object', extractTikTokDeliveries({ object: 11, entry: [{ id: '1' }] }).length === 0);
+check('survives an empty batch', extractTikTokDeliveries({ object: 1, entry: [] }).length === 0);
+check(
+  'handles a batch of several leads',
+  extractTikTokDeliveries({ object: 1, entry: [{ id: 'a' }, { id: 'b' }, { id: 'c' }] }).length === 3,
+);
+
+console.log('\nMapping — changes[] into a Tamkeen lead');
+
+const draft = await mapLeadToDraft(deliveries[0].inlineLead, deliveries[0].envelope);
+
+check('reads the name', draft.fullName === 'سارة المنصوري', draft.fullName);
+check('reads the phone and westernises the digits', draft.phone === '0551234567', draft.phone);
+check('reads the email', draft.email === 'sara@example.com', draft.email);
+check('reads the course', draft.courseRaw === 'إدارة المشاريع', draft.courseRaw);
+check('reads the branch question', draft.branchRaw === 'دبي', draft.branchRaw);
+check('tags the source as tiktok', draft.source === 'tiktok', draft.source);
+check(
+  'namespaces the lead id so it cannot collide with a Meta one',
+  draft.meta.leadgenId === 'tiktok:7510000000000000001',
+  draft.meta.leadgenId,
+);
+check('keeps the campaign name for reporting', draft.meta.campaignName === 'Tamkeen - Lead Gen - Dec');
+check('keeps the form name', draft.meta.formName === 'استفسار الدورات - دبي');
+check(
+  'reads create_time as epoch seconds',
+  draft.meta.createdTime.getTime() === 1765000000 * 1000,
+  draft.meta.createdTime.toISOString(),
+);
+check(
+  'keeps the raw answers for the agent to read',
+  draft.meta.rawFields?.['phone number'] === '٠٥٥١٢٣٤٥٦٧',
+  JSON.stringify(draft.meta.rawFields),
+);
+
+console.log('\nMapping — the Business API shape still works');
+
+const fromApi = await mapLeadToDraft(
+  {
+    id: '7510000000000000002',
+    page_id: '1790000000000000001',
+    create_time: '2026-12-06 09:30:00',
+    lead_data: { name: 'Omar', phone_number: '0509876543' },
+  },
+  {},
+);
+check('reads lead_data', fromApi.fullName === 'Omar' && fromApi.phone === '0509876543');
+check(
+  'reads the string timestamp as UTC, not as Dubai local time',
+  fromApi.meta.createdTime.toISOString() === '2026-12-06T09:30:00.000Z',
+  fromApi.meta.createdTime.toISOString(),
+);
+
+console.log(`\n${passed} passed, ${failures.length} failed`);
+if (failures.length > 0) console.log(failures.map((f) => `  - ${f}`).join('\n'));
+
+await mongoose.disconnect();
+process.exit(failures.length > 0 ? 1 : 0);

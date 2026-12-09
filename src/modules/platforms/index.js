@@ -9,11 +9,24 @@ import * as snapchatService from '../../services/snapchat.service.js';
 import { createPlatformRouter } from './platform.routes.js';
 
 /**
- * TikTok posts either a single event or a batch. Both shapes appear depending
- * on the app's delivery settings, so handle them the same way.
+ * TikTok posts a Meta-shaped envelope: { object, entry: [...], time }, where
+ * `object` is 1 for a lead and each entry holds the answers inline under
+ * `changes`. A single batch may carry up to a thousand entries, and TikTok
+ * promises at-least-once delivery, so duplicates are expected and left to the
+ * unique lead-id index downstream.
+ *
+ * `data` / `events` / a bare array are tolerated too. They are not in the
+ * current specification, but a webhook is the one interface we cannot redeploy
+ * our way out of if TikTok changes its mind mid-campaign.
  */
 function extractTikTokDeliveries(body) {
-  const events = Array.isArray(body) ? body : body.data ?? body.events ?? [body];
+  const events = Array.isArray(body)
+    ? body
+    : body.entry ?? body.data ?? body.events ?? [body];
+
+  // `object: 1` means lead. Anything else on this callback is another
+  // subscription's event and is not ours to turn into a customer.
+  if (!Array.isArray(body) && body.object !== undefined && Number(body.object) !== 1) return [];
 
   return events
     .filter((e) => e && typeof e === 'object')
@@ -21,11 +34,14 @@ function extractTikTokDeliveries(body) {
     .map((e) => {
       const lead = e.data ?? e.lead ?? e;
       return {
-        leadId: String(lead.lead_id ?? lead.id ?? ''),
+        leadId: String(lead.id ?? lead.lead_id ?? ''),
         inlineLead: lead,
         envelope: {
           pageId: lead.page_id,
           adId: lead.ad_id,
+          advertiserId: lead.advertiser_id,
+          libraryId: lead.library_id || undefined,
+          leadSource: lead.lead_source,
           createTime: lead.create_time ?? lead.created_time,
         },
       };
@@ -56,7 +72,8 @@ function extractSnapchatDeliveries(body) {
 
 export const tiktokRouter = createPlatformRouter({
   platform: AD_PLATFORM.TIKTOK,
-  signatureHeader: 'x-tt-signature',
+  // TikTok's documented header. Not x-tt-signature, which is the organic API's.
+  signatureHeader: 'x-open-signature',
   service: tiktokService,
   extractDeliveries: extractTikTokDeliveries,
 });

@@ -129,7 +129,11 @@ export function flattenAnswers(answers) {
   if (Array.isArray(answers)) {
     for (const item of answers) {
       if (!item || typeof item !== 'object') continue;
-      const key = normalizeKey(item.name ?? item.field_name ?? item.question ?? item.key ?? '');
+      // `field` is TikTok's name for this: its webhook sends the answers as
+      // [{ field: "phone_number", value: "05…" }].
+      const key = normalizeKey(
+        item.name ?? item.field_name ?? item.field ?? item.question ?? item.key ?? '',
+      );
       if (!key) continue;
       const raw = item.values ?? item.field_value ?? item.answer ?? item.value ?? '';
       flat[key] = (Array.isArray(raw) ? raw.join(', ') : String(raw ?? '')).trim();
@@ -168,7 +172,9 @@ export function labelledAnswers(answers) {
     ? answers
         .filter((item) => item && typeof item === 'object')
         .map((item) => [
-          String(item.name ?? item.field_name ?? item.question ?? item.key ?? '').trim(),
+          String(
+            item.name ?? item.field_name ?? item.field ?? item.question ?? item.key ?? '',
+          ).trim(),
           item.values ?? item.field_value ?? item.answer ?? item.value ?? '',
         ])
     : Object.entries(answers);

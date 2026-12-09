@@ -4,12 +4,18 @@
  * Shaped deliberately like meta.service.js so the three platforms stay
  * comparable, but the protocols genuinely differ:
  *
- *   - TikTok signs webhooks with HMAC-SHA256 over the raw body, the same as
- *     Meta, but sends the digest bare in `x-tt-signature` rather than prefixed
- *     with "sha256=".
- *   - The webhook payload already carries the answers for most form types, so
- *     unlike Meta there is often no second fetch. The Business API pull is kept
- *     as a fallback for payloads that only reference a lead id.
+ *   - TikTok signs webhooks with HMAC-SHA256 over the payload and sends the
+ *     digest bare in `X-Open-Signature` — not `x-tt-signature`, and with no
+ *     "sha256=" prefix. It signs the *unicode-escaped* form of the payload,
+ *     which only differs from the raw bytes when an answer is not ASCII. Every
+ *     Arabic name is not ASCII, so both forms are checked.
+ *   - There is no GET handshake. A subscription is created by calling
+ *     /subscription/subscribe/ with the app id, the app secret and the callback
+ *     URL; TikTok never asks the callback to echo a challenge.
+ *   - The webhook carries the answers inline under `entry[].changes`, so there
+ *     is normally no second fetch. The Business API pull is a fallback, and it
+ *     is per-form rather than per-lead: /lead/get/ takes an advertiser and a
+ *     page, and hands back the most recent lead — there is no fetch-by-id.
  *
  * Compliance: lead data handled here is used only to answer the enquiry the
  * person submitted on Tamkeen's own ad. See docs/META_COMPLIANCE.md — the same
@@ -28,7 +34,75 @@ const API = 'https://business-api.tiktok.com/open_api';
 // ---------------------------------------------------------------------------
 
 /**
- * Verify the `x-tt-signature` header over the exact bytes TikTok sent.
+ * Rewrite every non-ASCII character as a lowercase \uXXXX escape.
+ *
+ * TikTok's own words: "we generate the signature using an escaped unicode
+ * version of the payload, with lowercase hex digits ... if you just calculate
+ * against the decoded bytes, you will end up with a different signature."
+ * Whether the bytes on the wire are already escaped depends on how the sending
+ * service serialised them, and for a Tamkeen form the answers are Arabic, so
+ * this is the normal case rather than an edge one. Both forms are tried.
+ *
+ * @param {string} text
+ * @returns {string}
+ */
+function escapeUnicode(text) {
+  let out = '';
+  for (const ch of text) {
+    const code = ch.codePointAt(0);
+    if (code < 0x80) {
+      out += ch;
+      continue;
+    }
+    // Surrogate pairs escape as two units, which is what JSON does too.
+    for (let i = 0; i < ch.length; i += 1) {
+      out += `\\u${ch.charCodeAt(i).toString(16).padStart(4, '0')}`;
+    }
+  }
+  return out;
+}
+
+/**
+ * Re-read the delivery with TikTok's ids intact.
+ *
+ * TikTok writes ids as bare JSON numbers nineteen digits long — a lead id like
+ * 7510000000000000001. JSON.parse holds those as doubles, and anything past
+ * 2^53 loses its last digits: that lead arrives as 7510000000000000000, and so
+ * does the next one submitted a moment later. The unique leadgenId index then
+ * treats the second person as a duplicate of the first and drops them. The
+ * campaign spends, the form submits, and the customer is never called.
+ *
+ * So the raw text is re-read with long bare integers quoted first. Only digits
+ * in value position are touched — a run inside a string keeps its quotes and
+ * is skipped — and a parse failure falls back to what Express already had.
+ *
+ * @param {Buffer|string} rawBody
+ * @param {object} fallback  the body Express parsed
+ * @returns {object}
+ */
+export function parseBody(rawBody, fallback) {
+  const text = Buffer.isBuffer(rawBody) ? rawBody.toString('utf8') : String(rawBody ?? '');
+  if (!text) return fallback;
+
+  try {
+    // (^|[:,[{\s]) anchors the match to value position, so digits inside a
+    // quoted string — a phone number, say — are left exactly as they are.
+    const safe = text.replace(/([:,[{]\s*)(-?\d{16,})(?=\s*[,}\]])/g, '$1"$2"');
+    return JSON.parse(safe);
+  } catch {
+    return fallback;
+  }
+}
+
+/** Constant-time compare of two hex digests. */
+function digestsMatch(expected, received) {
+  const a = Buffer.from(expected, 'utf8');
+  const b = Buffer.from(received, 'utf8');
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+/**
+ * Verify the `X-Open-Signature` header over the payload TikTok signed.
  * @param {Buffer|string} rawBody
  * @param {string} signatureHeader
  */
@@ -39,16 +113,35 @@ export function verifySignature(rawBody, signatureHeader) {
   }
   if (!signatureHeader) return false;
 
-  // Accept a bare digest or a "sha256=" prefixed one; TikTok has shipped both.
-  const received = signatureHeader.startsWith('sha256=') ? signatureHeader.slice(7) : signatureHeader;
-  const expected = crypto.createHmac('sha256', env.TIKTOK_APP_SECRET).update(rawBody).digest('hex');
+  // Accept a bare digest or a "sha256=" prefixed one; TikTok documents it bare.
+  const received = signatureHeader.startsWith('sha256=')
+    ? signatureHeader.slice(7)
+    : signatureHeader.trim();
 
-  const a = Buffer.from(expected, 'utf8');
-  const b = Buffer.from(received, 'utf8');
-  return a.length === b.length && crypto.timingSafeEqual(a, b);
+  const sign = (payload) =>
+    crypto.createHmac('sha256', env.TIKTOK_APP_SECRET).update(payload).digest('hex');
+
+  // The bytes as sent. Correct whenever the sender already escaped non-ASCII,
+  // and correct for any all-ASCII payload.
+  if (digestsMatch(sign(rawBody), received)) return true;
+
+  // The same payload with non-ASCII escaped, which is the form TikTok's own
+  // documentation describes. Only reached when the first check failed, so a
+  // genuine mismatch still costs two HMACs and nothing else.
+  const text = Buffer.isBuffer(rawBody) ? rawBody.toString('utf8') : String(rawBody ?? '');
+  const escaped = escapeUnicode(text);
+  if (escaped !== text && digestsMatch(sign(escaped), received)) return true;
+
+  return false;
 }
 
-/** Answers TikTok's subscription handshake, which echoes a challenge like Meta's. */
+/**
+ * TikTok has no callback handshake: /subscription/subscribe/ authenticates with
+ * the app secret in the request body and the callback is trusted from then on.
+ * The GET route stays because the shared router offers one, and answering it
+ * lets an operator confirm from a browser that the URL reaches us at all. It
+ * gates on TIKTOK_VERIFY_TOKEN, which is ours to invent — TikTok never sends it.
+ */
 export function verifySubscription({ token, challenge }) {
   if (token && token === env.TIKTOK_VERIFY_TOKEN) return challenge;
   return null;
@@ -59,17 +152,43 @@ export function verifySubscription({ token, challenge }) {
 // ---------------------------------------------------------------------------
 
 /**
- * Pull a lead's answers when the webhook carried only a reference.
- * @param {string} leadId
- * @returns {Promise<object|null>}
+ * Pull the most recent lead for a form.
+ *
+ * Not a fetch-by-id, however much the name suggests one: /lead/get/ takes an
+ * advertiser (or form library) and a page, and TikTok exposes no endpoint that
+ * returns an arbitrary lead by its id. That is survivable because the webhook
+ * carries the answers inline — this exists for the test-lead round trip and for
+ * the rare delivery that arrives with `changes` empty. The lead id is passed in
+ * only so the caller can check it got the lead it asked for.
+ *
+ * @param {string} [leadId]   expected lead id, for the sanity check
+ * @param {object} [scope]    { pageId, advertiserId, libraryId, leadSource }
+ * @returns {Promise<object|null>} an entry-shaped record, or null
  */
-export async function fetchLead(leadId) {
+export async function fetchLead(leadId, scope = {}) {
   if (!env.TIKTOK_ACCESS_TOKEN) {
     logger.warn('TIKTOK_ACCESS_TOKEN is not set, cannot fetch lead details');
     return null;
   }
 
-  const url = `${API}/${env.TIKTOK_API_VERSION}/page/lead/get/?lead_id=${encodeURIComponent(leadId)}`;
+  const advertiserId = scope.advertiserId ?? env.TIKTOK_ADVERTISER_ID;
+  const leadSource = scope.leadSource ?? 'INSTANT_FORM';
+
+  if (!advertiserId && !scope.libraryId) {
+    logger.warn('No TikTok advertiser id to fetch against, set TIKTOK_ADVERTISER_ID');
+    return null;
+  }
+  if (leadSource === 'INSTANT_FORM' && !scope.pageId) {
+    logger.warn(`No TikTok page id on lead ${leadId}, cannot fetch its answers`);
+    return null;
+  }
+
+  const query = new URLSearchParams({ lead_source: leadSource });
+  if (advertiserId) query.set('advertiser_id', String(advertiserId));
+  if (scope.libraryId) query.set('library_id', String(scope.libraryId));
+  if (scope.pageId) query.set('page_id', String(scope.pageId));
+
+  const url = `${API}/${env.TIKTOK_API_VERSION}/lead/get/?${query}`;
 
   try {
     const res = await fetch(url, { headers: { 'Access-Token': env.TIKTOK_ACCESS_TOKEN } });
@@ -80,7 +199,23 @@ export async function fetchLead(leadId) {
       logger.error(`TikTok lead fetch failed for ${leadId}: ${body.message ?? res.status}`);
       return null;
     }
-    return body.data ?? null;
+
+    const { lead_data: leadData, meta_data: metaData } = body.data ?? {};
+    if (!leadData) return null;
+
+    // Refuse a lead that is not the one asked for rather than filing someone
+    // else's answers under this id: the endpoint returns the newest lead for
+    // the form, and between the webhook and this call another may have landed.
+    if (leadId && metaData?.lead_id && String(metaData.lead_id) !== String(leadId)) {
+      logger.warn(
+        `TikTok returned lead ${metaData.lead_id} when ${leadId} was asked for, dropping it`,
+      );
+      return null;
+    }
+
+    // Flattened into the entry shape the mapper already reads, so one mapper
+    // covers both the webhook and this path.
+    return { ...(metaData ?? {}), id: metaData?.lead_id ?? leadId, lead_data: leadData };
   } catch (err) {
     logger.error(`TikTok lead fetch threw for ${leadId}`, err);
     return null;
@@ -92,6 +227,27 @@ export async function fetchLead(leadId) {
 // ---------------------------------------------------------------------------
 
 /**
+ * TikTok states the time two different ways and neither carries a zone.
+ *
+ * The webhook sends an epoch in seconds; /lead/get/ sends "2025-01-01 00:00:01",
+ * documented as UTC+0. Handing that string to `new Date` reads it as local time,
+ * which on a Dubai server files every lead four hours early — so the zone is
+ * spelled out rather than left to the runtime.
+ *
+ * @param {string|number} [raw]
+ * @returns {Date}
+ */
+function parseCreateTime(raw) {
+  if (raw === undefined || raw === null || raw === '') return new Date();
+  if (Number.isFinite(Number(raw))) return new Date(Number(raw) * 1000);
+
+  const text = String(raw).trim();
+  const plain = /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}$/.test(text);
+  const parsed = new Date(plain ? `${text.replace(' ', 'T')}Z` : text);
+  return Number.isNaN(parsed.getTime()) ? new Date() : parsed;
+}
+
+/**
  * Turn a TikTok lead record into the draft shape the Lead model expects.
  *
  * @param {object} lead      the lead object from the webhook or the API
@@ -99,8 +255,11 @@ export async function fetchLead(leadId) {
  * @returns {Promise<object>} draft lead payload
  */
 export async function mapLeadToDraft(lead = {}, envelope = {}) {
-  // TikTok has used several names for the answer list over the years.
-  const answers = lead.field_data ?? lead.form_data ?? lead.answers ?? lead.fields ?? {};
+  // `changes` is what the webhook actually sends: [{ field, value }]. The rest
+  // are shapes TikTok has used elsewhere, kept so a Business API record or an
+  // older delivery still maps rather than arriving blank.
+  const answers =
+    lead.changes ?? lead.lead_data ?? lead.field_data ?? lead.form_data ?? lead.answers ?? lead.fields ?? {};
   const identity = await extractLeadIdentity(answers);
 
   const leadId = String(lead.lead_id ?? lead.id ?? envelope.leadId ?? '');
@@ -127,7 +286,7 @@ export async function mapLeadToDraft(lead = {}, envelope = {}) {
       campaignName: lead.campaign_name,
       adsetId: lead.adgroup_id,
       adsetName: lead.adgroup_name,
-      createdTime: createdRaw ? new Date(Number.isFinite(Number(createdRaw)) ? Number(createdRaw) * 1000 : createdRaw) : new Date(),
+      createdTime: parseCreateTime(createdRaw),
       rawFields: identity.answers,
     },
   };
@@ -137,10 +296,13 @@ export async function mapLeadToDraft(lead = {}, envelope = {}) {
 export function integrationStatus() {
   return {
     platform: AD_PLATFORM.TIKTOK,
+    appIdConfigured: Boolean(env.TIKTOK_APP_ID),
     appSecretConfigured: Boolean(env.TIKTOK_APP_SECRET),
     verifyTokenConfigured: Boolean(env.TIKTOK_VERIFY_TOKEN),
     accessTokenConfigured: Boolean(env.TIKTOK_ACCESS_TOKEN),
+    advertiserConfigured: Boolean(env.TIKTOK_ADVERTISER_ID),
     apiVersion: env.TIKTOK_API_VERSION,
     webhookPath: '/api/tiktok/webhook',
+    signatureHeader: 'X-Open-Signature',
   };
 }

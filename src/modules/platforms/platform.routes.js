@@ -70,7 +70,13 @@ export function createPlatformRouter({ platform, signatureHeader, service, extra
 
       let deliveries = [];
       try {
-        deliveries = extractDeliveries(req.body ?? {}) ?? [];
+        // A network may need the raw text rather than what express.json made
+        // of it — TikTok does, because its ids are too long to survive being
+        // held as doubles.
+        const body = service.parseBody
+          ? service.parseBody(req.rawBody ?? '', req.body ?? {})
+          : req.body ?? {};
+        deliveries = extractDeliveries(body) ?? [];
       } catch (err) {
         logger.error(`Could not read the ${label} webhook payload`, err);
         return;
@@ -92,7 +98,9 @@ export function createPlatformRouter({ platform, signatureHeader, service, extra
     let raw = inlineLead;
     if (!raw || !hasAnswers(raw)) {
       if (!leadId) return;
-      raw = await service.fetchLead(leadId);
+      // The envelope goes with it: TikTok's pull is scoped to an advertiser and
+      // a form, not to a lead id, so without it there is nothing to ask for.
+      raw = await service.fetchLead(leadId, envelope);
     }
 
     if (!raw) {
@@ -139,10 +147,20 @@ export function createPlatformRouter({ platform, signatureHeader, service, extra
     '/leads/:leadId/sync',
     requireMediaBuyer,
     asyncHandler(async (req, res) => {
-      const raw = await service.fetchLead(req.params.leadId);
+      // Scope comes off the query string because TikTok's pull needs it: a
+      // lead id alone identifies nothing it will answer. Meta and Snapchat
+      // ignore the second argument.
+      const scope = {
+        pageId: req.query.page_id,
+        advertiserId: req.query.advertiser_id,
+        libraryId: req.query.library_id,
+        leadSource: req.query.lead_source,
+      };
+
+      const raw = await service.fetchLead(req.params.leadId, scope);
       if (!raw) throw badRequest(`Could not fetch that lead from ${label}, check the access token`);
 
-      const draft = await service.mapLeadToDraft(raw, { leadId: req.params.leadId });
+      const draft = await service.mapLeadToDraft(raw, { ...scope, leadId: req.params.leadId });
       const result = await finishIntake(draft, `${label} replay ${req.params.leadId}`);
 
       res.json({ success: true, data: { leadId: result.lead._id, duplicate: result.duplicate } });
@@ -154,7 +172,18 @@ export function createPlatformRouter({ platform, signatureHeader, service, extra
 
 /** Did this payload actually carry the form answers, or only a reference? */
 function hasAnswers(raw) {
-  const answers = raw.field_data ?? raw.form_data ?? raw.answers ?? raw.fields ?? raw.form_response ?? raw.user_data;
+  // `changes` is TikTok's, `lead_data` its Business API's; the rest are Meta's
+  // and Snapchat's. Missing one here is not a dropped lead but a pointless
+  // round trip to the network for answers already in hand.
+  const answers =
+    raw.changes ??
+    raw.lead_data ??
+    raw.field_data ??
+    raw.form_data ??
+    raw.answers ??
+    raw.fields ??
+    raw.form_response ??
+    raw.user_data;
   if (!answers) return false;
   return Array.isArray(answers) ? answers.length > 0 : Object.keys(answers).length > 0;
 }

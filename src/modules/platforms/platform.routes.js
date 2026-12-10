@@ -142,6 +142,56 @@ export function createPlatformRouter({ platform, signatureHeader, service, extra
     }),
   );
 
+  /**
+   * Register this server's webhook with the network, and read back what the
+   * network thinks it is sending us.
+   *
+   * Only mounted for a network whose registration is an API call rather than a
+   * page in its own dashboard — TikTok today. The alternative is an operator
+   * copying four secrets into a terminal, which is how they end up pasted into
+   * chats and screenshots.
+   *
+   * The callback URL is derived from the request rather than configured, so it
+   * cannot drift away from where this server is actually reachable.
+   */
+  if (service.subscribe) {
+    const callbackUrl = (req) =>
+      `${env.PUBLIC_API_URL || `${req.protocol}://${req.get('host')}`}${service.integrationStatus().webhookPath}`;
+
+    router.post(
+      '/subscribe',
+      requireMediaBuyer,
+      asyncHandler(async (req, res) => {
+        const url = callbackUrl(req);
+        const result = await service.subscribe(url);
+        if (!result.ok) throw badRequest(result.message ?? `${label} refused the subscription`);
+        res.json({ success: true, data: { ...result, callbackUrl: url } });
+      }),
+    );
+
+    router.get(
+      '/subscription',
+      requireMediaBuyer,
+      asyncHandler(async (req, res) => {
+        const result = await service.getSubscriptions();
+        const expected = callbackUrl(req);
+        res.json({
+          success: true,
+          data: {
+            ...result,
+            expectedCallbackUrl: expected,
+            // The one thing worth knowing: is a subscription pointed at *this*
+            // deployment? A live subscription aimed at a dead URL looks healthy
+            // in TikTok's dashboard and delivers nothing.
+            pointingHere: Boolean(
+              result.subscriptions?.some((s) => s.callback_url === expected),
+            ),
+          },
+        });
+      }),
+    );
+  }
+
   /** Replay one lead by id — the recovery path when a delivery was missed. */
   router.post(
     '/leads/:leadId/sync',

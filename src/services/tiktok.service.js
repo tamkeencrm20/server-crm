@@ -148,6 +148,115 @@ export function verifySubscription({ token, challenge }) {
 }
 
 // ---------------------------------------------------------------------------
+// Subscription
+//
+// TikTok has no page in its developer portal for setting a callback URL: the
+// only way to register one is to POST /subscription/subscribe/ with the app id,
+// the app secret, the access token and the advertiser id. Asking an operator to
+// paste four secrets into a terminal to do that is how secrets end up in
+// screenshots and chat logs, and it had already happened twice by the time this
+// was written. The server holds all four anyway, so it makes the call itself.
+// ---------------------------------------------------------------------------
+
+/** Which of the four settings this needs are missing? */
+function missingSubscriptionConfig() {
+  return [
+    ['TIKTOK_APP_ID', env.TIKTOK_APP_ID],
+    ['TIKTOK_APP_SECRET', env.TIKTOK_APP_SECRET],
+    ['TIKTOK_ACCESS_TOKEN', env.TIKTOK_ACCESS_TOKEN],
+    ['TIKTOK_ADVERTISER_ID', env.TIKTOK_ADVERTISER_ID],
+  ]
+    .filter(([, value]) => !value)
+    .map(([name]) => name);
+}
+
+/**
+ * Ask TikTok to deliver this ad account's leads to our webhook.
+ *
+ * Safe to call more than once: TikTok treats a repeat as the same subscription
+ * rather than creating a second one, and re-running it is the normal way to
+ * point an existing app at a new callback URL after a redeploy.
+ *
+ * @param {string} callbackUrl  the public https URL of our webhook
+ * @returns {Promise<{ok: boolean, subscriptionId?: string, code?: number, message?: string}>}
+ */
+export async function subscribe(callbackUrl) {
+  const missing = missingSubscriptionConfig();
+  if (missing.length > 0) {
+    return { ok: false, message: `Not configured yet — missing ${missing.join(', ')}` };
+  }
+  if (!/^https:\/\//.test(callbackUrl)) {
+    return { ok: false, message: `TikTok only delivers to https, and this is ${callbackUrl}` };
+  }
+
+  const body = {
+    app_id: env.TIKTOK_APP_ID,
+    secret: env.TIKTOK_APP_SECRET,
+    subscribe_entity: 'LEAD',
+    callback_url: callbackUrl,
+    subscription_detail: {
+      access_token: env.TIKTOK_ACCESS_TOKEN,
+      advertiser_id: env.TIKTOK_ADVERTISER_ID,
+    },
+  };
+
+  try {
+    const res = await fetch(`${API}/${env.TIKTOK_API_VERSION}/subscription/subscribe/`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const json = await res.json();
+
+    if (json.code !== 0) {
+      // The message is TikTok's own and names the field at fault, which is the
+      // whole value of surfacing it rather than a generic failure.
+      logger.error(`TikTok subscribe refused (${json.code}): ${json.message}`);
+      return { ok: false, code: json.code, message: json.message };
+    }
+
+    const subscriptionId = json.data?.subscription_id;
+    logger.info(`TikTok leads subscribed to ${callbackUrl} (subscription ${subscriptionId})`);
+    return { ok: true, subscriptionId };
+  } catch (err) {
+    logger.error('TikTok subscribe threw', err);
+    return { ok: false, message: err.message };
+  }
+}
+
+/**
+ * The lead subscriptions TikTok currently holds for this app.
+ *
+ * Read-only, and the honest answer to "is it actually connected?" — the local
+ * settings say only that we are ready to receive, not that TikTok will send.
+ *
+ * @returns {Promise<{ok: boolean, subscriptions?: object[], message?: string}>}
+ */
+export async function getSubscriptions() {
+  if (!env.TIKTOK_APP_ID || !env.TIKTOK_APP_SECRET) {
+    return { ok: false, message: 'Not configured yet — missing TIKTOK_APP_ID or TIKTOK_APP_SECRET' };
+  }
+
+  const query = new URLSearchParams({
+    app_id: env.TIKTOK_APP_ID,
+    secret: env.TIKTOK_APP_SECRET,
+    subscribe_entity: 'LEAD',
+    page_size: '100',
+  });
+
+  try {
+    const res = await fetch(`${API}/${env.TIKTOK_API_VERSION}/subscription/get/?${query}`);
+    const json = await res.json();
+
+    if (json.code !== 0) return { ok: false, code: json.code, message: json.message };
+    return { ok: true, subscriptions: json.data?.list ?? json.data?.subscriptions ?? [] };
+  } catch (err) {
+    logger.error('TikTok subscription lookup threw', err);
+    return { ok: false, message: err.message };
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Business API
 // ---------------------------------------------------------------------------
 

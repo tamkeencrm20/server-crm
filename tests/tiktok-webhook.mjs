@@ -21,8 +21,12 @@ import mongoose from 'mongoose';
 const MONGO = process.env.MONGO_URI ?? 'mongodb://127.0.0.1:27017/tamkeen_crm';
 const SECRET = 'test-app-secret-not-a-real-one';
 
+// Set before anything imports env.js: that module freezes a snapshot of
+// process.env at import time, so assigning later has no effect.
 process.env.TIKTOK_APP_SECRET = SECRET;
 process.env.TIKTOK_ADVERTISER_ID = '7000000000000000000';
+process.env.TIKTOK_APP_ID = 'app-1';
+process.env.TIKTOK_ACCESS_TOKEN = 'token-1';
 
 let passed = 0; const failures = [];
 const check = (name, ok, detail = '') => {
@@ -234,6 +238,59 @@ check(
   fromApi.meta.createdTime.toISOString() === '2026-12-06T09:30:00.000Z',
   fromApi.meta.createdTime.toISOString(),
 );
+
+console.log('\nSubscription — the server registers its own webhook');
+
+const { subscribe, getSubscriptions } = await import('../src/services/tiktok.service.js');
+
+// Stand in for the network so nothing leaves the machine.
+const realFetch = globalThis.fetch;
+let sent = null;
+globalThis.fetch = async (url, init) => {
+  sent = { url: String(url), init };
+  return { ok: true, json: async () => ({ code: 0, data: { subscription_id: 'sub-1' } }) };
+};
+
+const CALLBACK = 'https://server-crm.example.app/api/tiktok/webhook';
+const ok = await subscribe(CALLBACK);
+
+check('reports success', ok.ok === true && ok.subscriptionId === 'sub-1', JSON.stringify(ok));
+check('posts to /subscription/subscribe/', sent.url.endsWith('/v1.3/subscription/subscribe/'), sent.url);
+check('uses POST', sent.init.method === 'POST');
+
+const body = JSON.parse(sent.init.body);
+check('asks for LEAD events', body.subscribe_entity === 'LEAD', body.subscribe_entity);
+check('sends our callback url', body.callback_url === CALLBACK, body.callback_url);
+check('sends the app id and secret at the top level', body.app_id === 'app-1' && body.secret === SECRET);
+check(
+  'sends the access token and advertiser inside subscription_detail',
+  body.subscription_detail.access_token === 'token-1' &&
+    body.subscription_detail.advertiser_id === '7000000000000000000',
+  JSON.stringify(body.subscription_detail),
+);
+
+sent = null;
+const insecure = await subscribe('http://server-crm.example.app/api/tiktok/webhook');
+check('refuses a plain-http callback', insecure.ok === false, JSON.stringify(insecure));
+check('and does not call TikTok to find that out', sent === null);
+
+globalThis.fetch = async () => ({ ok: true, json: async () => ({ code: 40002, message: 'Invalid advertiser_id' }) });
+const refused = await subscribe(CALLBACK);
+check("surfaces TikTok's own refusal message", refused.ok === false && refused.message === 'Invalid advertiser_id', JSON.stringify(refused));
+
+globalThis.fetch = async () => ({ ok: true, json: async () => ({ code: 0, data: { list: [{ callback_url: CALLBACK }] } }) });
+const subs = await getSubscriptions();
+check('reads back the registered subscriptions', subs.ok === true && subs.subscriptions.length === 1);
+
+globalThis.fetch = realFetch;
+
+console.log('\nRouting — the subscribe routes exist only where they apply');
+
+const { tiktokRouter, snapchatRouter } = await import('../src/modules/platforms/index.js');
+const paths = (r) => r.stack.filter((l) => l.route).map((l) => l.route.path);
+check('tiktok has /subscribe', paths(tiktokRouter).includes('/subscribe'), paths(tiktokRouter).join(' '));
+check('tiktok has /subscription', paths(tiktokRouter).includes('/subscription'));
+check('snapchat has neither', !paths(snapchatRouter).some((p) => p.startsWith('/subscri')), paths(snapchatRouter).join(' '));
 
 console.log(`\n${passed} passed, ${failures.length} failed`);
 if (failures.length > 0) console.log(failures.map((f) => `  - ${f}`).join('\n'));

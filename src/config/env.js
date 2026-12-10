@@ -48,6 +48,20 @@ const schema = z.object({
    */
   META_PAGE_BRANCHES: z.string().optional(),
 
+  /**
+   * Where this server is reachable from the public internet, without a
+   * trailing slash — "https://server-crm-production-xxxx.up.railway.app".
+   *
+   * Only needed to tell an ad network where to deliver webhooks. Left unset,
+   * the network is given the host off the registering request, which behind
+   * Railway's proxy is already the right one; set it when a proxy rewrites the
+   * Host header, or to pin the value rather than trust a header.
+   */
+  PUBLIC_API_URL: z
+    .string()
+    .optional()
+    .transform((v) => v?.replace(/\/+$/, '')),
+
   // TikTok Lead Generation — optional until the Business account is wired up.
   TIKTOK_APP_ID: z.string().optional(),
   TIKTOK_APP_SECRET: z.string().optional(),

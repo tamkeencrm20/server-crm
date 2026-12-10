@@ -26,6 +26,7 @@ import env from '../config/env.js';
 import logger from '../utils/logger.js';
 import { AD_PLATFORM, LEAD_SOURCE } from '../config/constants.js';
 import { extractLeadIdentity, isTestValue } from './leadFields.js';
+import { SETTING_KEYS, readSetting, writeSetting } from '../models/Setting.js';
 
 const API = 'https://business-api.tiktok.com/open_api';
 
@@ -158,13 +159,107 @@ export function verifySubscription({ token, challenge }) {
 // was written. The server holds all four anyway, so it makes the call itself.
 // ---------------------------------------------------------------------------
 
-/** Which of the four settings this needs are missing? */
-function missingSubscriptionConfig() {
+/**
+ * A reason worth showing. TikTok sometimes answers with a code and an empty
+ * message — 40002 on a malformed auth_code does exactly that — and a blank
+ * error on screen is indistinguishable from the request never happening.
+ *
+ * @param {object} json  TikTok's response body
+ * @param {string} fallback
+ */
+function refusal(json, fallback) {
+  const message = String(json?.message ?? '').trim();
+  if (message) return message;
+  return json?.code ? `${fallback} (TikTok code ${json.code})` : fallback;
+}
+
+/**
+ * The access token, preferring the one the app obtained for itself.
+ *
+ * The environment variable stays supported as a fallback, but it is the
+ * lesser path: a token pasted in by hand is a token that was read out, and
+ * the authorize flow exists so that never has to happen.
+ */
+export async function accessToken() {
+  return (await readSetting(SETTING_KEYS.TIKTOK_ACCESS_TOKEN)) || env.TIKTOK_ACCESS_TOKEN;
+}
+
+/** The ad account, likewise: learned at authorization, or configured. */
+export async function advertiserId() {
+  return (await readSetting(SETTING_KEYS.TIKTOK_ADVERTISER_ID)) || env.TIKTOK_ADVERTISER_ID;
+}
+
+/**
+ * Trade the one-hour `auth_code` from the advertiser authorization redirect
+ * for a long-term access token, and keep the result.
+ *
+ * The code is the only thing an operator has to carry, and it is nearly
+ * harmless: single-use, and dead within the hour. The app id and secret never
+ * leave the server, and the token it buys is stored rather than shown.
+ *
+ * The usual mistake this fixes: the redirect URL carries `auth_code=...`, it
+ * looks like a credential, and it gets pasted straight into the access-token
+ * setting. TikTok then answers every call with "Access token is incorrect or
+ * has been revoked", which does not hint that the wrong kind of value was
+ * supplied.
+ *
+ * @param {string} authCode  the `auth_code` query parameter from the redirect
+ * @returns {Promise<{ok: boolean, advertiserIds?: string[], message?: string}>}
+ */
+export async function authorize(authCode) {
+  if (!env.TIKTOK_APP_ID || !env.TIKTOK_APP_SECRET) {
+    return { ok: false, message: 'Not configured yet — missing TIKTOK_APP_ID or TIKTOK_APP_SECRET' };
+  }
+  const code = String(authCode ?? '').trim();
+  if (!code) return { ok: false, message: 'No auth_code supplied' };
+
+  try {
+    const res = await fetch(`${API}/${env.TIKTOK_API_VERSION}/oauth/token/`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        grant_type: 'authorization_code',
+        client_id: env.TIKTOK_APP_ID,
+        client_secret: env.TIKTOK_APP_SECRET,
+        code,
+      }),
+    });
+    const json = await res.json();
+
+    if (json.code !== 0 || !json.access_token) {
+      const why = refusal(json, 'TikTok would not accept that auth_code');
+      logger.error(`TikTok authorize refused (${json.code}): ${why}`);
+      return { ok: false, code: json.code, message: why };
+    }
+
+    await writeSetting(SETTING_KEYS.TIKTOK_ACCESS_TOKEN, json.access_token);
+
+    // TikTok names the ad accounts the token can reach. Taking the first saves
+    // the operator looking it up, and taking it from the token guarantees the
+    // two agree — a token for one account and an id for another fails later,
+    // confusingly, at the first lead rather than here.
+    const advertiserIds = (json.advertiser_ids ?? []).map(String);
+    if (advertiserIds.length > 0) {
+      await writeSetting(SETTING_KEYS.TIKTOK_ADVERTISER_ID, advertiserIds[0]);
+    }
+
+    logger.info(
+      `TikTok authorized — token stored, ${advertiserIds.length} ad account(s): ${advertiserIds.join(', ')}`,
+    );
+    return { ok: true, advertiserIds };
+  } catch (err) {
+    logger.error('TikTok authorize threw', err);
+    return { ok: false, message: err.message };
+  }
+}
+
+/** Which of the four things this needs are missing? */
+async function missingSubscriptionConfig() {
   return [
     ['TIKTOK_APP_ID', env.TIKTOK_APP_ID],
     ['TIKTOK_APP_SECRET', env.TIKTOK_APP_SECRET],
-    ['TIKTOK_ACCESS_TOKEN', env.TIKTOK_ACCESS_TOKEN],
-    ['TIKTOK_ADVERTISER_ID', env.TIKTOK_ADVERTISER_ID],
+    ['access token', await accessToken()],
+    ['ad account', await advertiserId()],
   ]
     .filter(([, value]) => !value)
     .map(([name]) => name);
@@ -181,7 +276,7 @@ function missingSubscriptionConfig() {
  * @returns {Promise<{ok: boolean, subscriptionId?: string, code?: number, message?: string}>}
  */
 export async function subscribe(callbackUrl) {
-  const missing = missingSubscriptionConfig();
+  const missing = await missingSubscriptionConfig();
   if (missing.length > 0) {
     return { ok: false, message: `Not configured yet — missing ${missing.join(', ')}` };
   }
@@ -195,8 +290,8 @@ export async function subscribe(callbackUrl) {
     subscribe_entity: 'LEAD',
     callback_url: callbackUrl,
     subscription_detail: {
-      access_token: env.TIKTOK_ACCESS_TOKEN,
-      advertiser_id: env.TIKTOK_ADVERTISER_ID,
+      access_token: await accessToken(),
+      advertiser_id: await advertiserId(),
     },
   };
 
@@ -209,10 +304,11 @@ export async function subscribe(callbackUrl) {
     const json = await res.json();
 
     if (json.code !== 0) {
-      // The message is TikTok's own and names the field at fault, which is the
-      // whole value of surfacing it rather than a generic failure.
-      logger.error(`TikTok subscribe refused (${json.code}): ${json.message}`);
-      return { ok: false, code: json.code, message: json.message };
+      // TikTok's own wording names the field at fault, which is the whole
+      // value of surfacing it rather than a generic failure.
+      const why = refusal(json, 'TikTok would not register the webhook');
+      logger.error(`TikTok subscribe refused (${json.code}): ${why}`);
+      return { ok: false, code: json.code, message: why };
     }
 
     const subscriptionId = json.data?.subscription_id;
@@ -275,16 +371,17 @@ export async function getSubscriptions() {
  * @returns {Promise<object|null>} an entry-shaped record, or null
  */
 export async function fetchLead(leadId, scope = {}) {
-  if (!env.TIKTOK_ACCESS_TOKEN) {
-    logger.warn('TIKTOK_ACCESS_TOKEN is not set, cannot fetch lead details');
+  const token = await accessToken();
+  if (!token) {
+    logger.warn('No TikTok access token yet, cannot fetch lead details');
     return null;
   }
 
-  const advertiserId = scope.advertiserId ?? env.TIKTOK_ADVERTISER_ID;
+  const advertiser = scope.advertiserId ?? (await advertiserId());
   const leadSource = scope.leadSource ?? 'INSTANT_FORM';
 
-  if (!advertiserId && !scope.libraryId) {
-    logger.warn('No TikTok advertiser id to fetch against, set TIKTOK_ADVERTISER_ID');
+  if (!advertiser && !scope.libraryId) {
+    logger.warn('No TikTok ad account to fetch against — authorize the app first');
     return null;
   }
   if (leadSource === 'INSTANT_FORM' && !scope.pageId) {
@@ -293,14 +390,14 @@ export async function fetchLead(leadId, scope = {}) {
   }
 
   const query = new URLSearchParams({ lead_source: leadSource });
-  if (advertiserId) query.set('advertiser_id', String(advertiserId));
+  if (advertiser) query.set('advertiser_id', String(advertiser));
   if (scope.libraryId) query.set('library_id', String(scope.libraryId));
   if (scope.pageId) query.set('page_id', String(scope.pageId));
 
   const url = `${API}/${env.TIKTOK_API_VERSION}/lead/get/?${query}`;
 
   try {
-    const res = await fetch(url, { headers: { 'Access-Token': env.TIKTOK_ACCESS_TOKEN } });
+    const res = await fetch(url, { headers: { 'Access-Token': token } });
     const body = await res.json();
 
     // TikTok answers 200 with a non-zero `code` on failure rather than an HTTP error.
@@ -425,14 +522,19 @@ export async function mapLeadToDraft(lead = {}, envelope = {}) {
 }
 
 /** Everything the admin settings page needs to show about this integration. */
-export function integrationStatus() {
+export async function integrationStatus() {
+  const [token, advertiser] = await Promise.all([accessToken(), advertiserId()]);
+
   return {
     platform: AD_PLATFORM.TIKTOK,
     appIdConfigured: Boolean(env.TIKTOK_APP_ID),
     appSecretConfigured: Boolean(env.TIKTOK_APP_SECRET),
     verifyTokenConfigured: Boolean(env.TIKTOK_VERIFY_TOKEN),
-    accessTokenConfigured: Boolean(env.TIKTOK_ACCESS_TOKEN),
-    advertiserConfigured: Boolean(env.TIKTOK_ADVERTISER_ID),
+    accessTokenConfigured: Boolean(token),
+    advertiserConfigured: Boolean(advertiser),
+    // Which of the two routes the token came by, so the page can say whether
+    // the app holds its own authorization or is leaning on a pasted value.
+    authorized: Boolean(await readSetting(SETTING_KEYS.TIKTOK_ACCESS_TOKEN)),
     apiVersion: env.TIKTOK_API_VERSION,
     webhookPath: '/api/tiktok/webhook',
     signatureHeader: 'X-Open-Signature',

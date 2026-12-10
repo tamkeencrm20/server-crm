@@ -284,6 +284,61 @@ check('reads back the registered subscriptions', subs.ok === true && subs.subscr
 
 globalThis.fetch = realFetch;
 
+console.log('\nAuthorize — the auth_code is traded for a token the app keeps');
+
+const { authorize, accessToken, advertiserId, integrationStatus } = await import('../src/services/tiktok.service.js');
+const { default: Setting, SETTING_KEYS } = await import('../src/models/Setting.js');
+
+await Setting.deleteMany({ key: { $in: Object.values(SETTING_KEYS) } });
+
+globalThis.fetch = async (url, init) => {
+  sent = { url: String(url), init };
+  return {
+    ok: true,
+    json: async () => ({
+      code: 0,
+      access_token: 'long-term-token',
+      token_type: 'Bearer',
+      advertiser_ids: ['7294007054025697382'],
+    }),
+  };
+};
+
+const auth = await authorize('  one-hour-code  ');
+check('reports success', auth.ok === true, JSON.stringify(auth));
+check('posts to /oauth/token/', sent.url.endsWith('/v1.3/oauth/token/'), sent.url);
+
+const authBody = JSON.parse(sent.init.body);
+check('uses grant_type authorization_code', authBody.grant_type === 'authorization_code');
+check('sends the app id as client_id', authBody.client_id === 'app-1');
+check('sends the secret as client_secret', authBody.client_secret === SECRET);
+check('trims the pasted code', authBody.code === 'one-hour-code', authBody.code);
+
+check('stores the token', (await accessToken()) === 'long-term-token');
+check('learns the ad account from the token', (await advertiserId()) === '7294007054025697382');
+check('does not hand the token back to the caller', !JSON.stringify(auth).includes('long-term-token'));
+check('reports the ad account back', auth.advertiserIds[0] === '7294007054025697382');
+check('the stored token wins over the env var', (await accessToken()) !== 'token-1');
+
+const st = await integrationStatus();
+check('status reports authorized', st.authorized === true && st.accessTokenConfigured === true);
+
+globalThis.fetch = async () => ({
+  ok: true,
+  json: async () => ({ code: 40001, message: 'Auth code is invalid or expired' }),
+});
+const stale = await authorize('used-already');
+check(
+  'an expired code surfaces TikTok' + "’" + 's wording',
+  stale.ok === false && stale.message === 'Auth code is invalid or expired',
+  JSON.stringify(stale),
+);
+check('and does not wipe the token already stored', (await accessToken()) === 'long-term-token');
+check('an empty code never reaches TikTok', (await authorize('   ')).ok === false);
+
+await Setting.deleteMany({ key: { $in: Object.values(SETTING_KEYS) } });
+globalThis.fetch = realFetch;
+
 console.log('\nRouting — the subscribe routes exist only where they apply');
 
 const { tiktokRouter, snapchatRouter } = await import('../src/modules/platforms/index.js');

@@ -133,7 +133,7 @@ export function createPlatformRouter({ platform, signatureHeader, service, extra
       res.json({
         success: true,
         data: {
-          ...service.integrationStatus(),
+          ...(await service.integrationStatus()),
           totalLeads: total,
           lastLeadAt: last?.createdAt ?? null,
           lastCampaign: last?.meta?.campaignName ?? null,
@@ -156,7 +156,28 @@ export function createPlatformRouter({ platform, signatureHeader, service, extra
    */
   if (service.subscribe) {
     const callbackUrl = (req) =>
-      `${env.PUBLIC_API_URL || `${req.protocol}://${req.get('host')}`}${service.integrationStatus().webhookPath}`;
+      `${env.PUBLIC_API_URL || `${req.protocol}://${req.get('host')}`}/api/${platform}/webhook`;
+
+    /**
+     * Trade the authorization redirect's `auth_code` for a stored token.
+     *
+     * The code is all the operator carries, and it is nearly harmless: single
+     * use, and dead within the hour. The app secret stays here, and the token
+     * it buys is never returned — only the ad accounts it reaches, so the page
+     * can confirm the right account was authorized.
+     */
+    if (service.authorize) {
+      router.post(
+        '/authorize',
+        requireMediaBuyer,
+        validate(z.object({ authCode: z.string().trim().min(1) })),
+        asyncHandler(async (req, res) => {
+          const result = await service.authorize(req.body.authCode);
+          if (!result.ok) throw badRequest(result.message ?? `${label} refused the authorization`);
+          res.json({ success: true, data: { advertiserIds: result.advertiserIds ?? [] } });
+        }),
+      );
+    }
 
     router.post(
       '/subscribe',

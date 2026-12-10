@@ -170,6 +170,55 @@ check(
 
 console.log('\nMapping — the Business API shape still works');
 
+const testDelivery = extractTikTokDeliveries({
+  object: 1,
+  entry: [
+    {
+      id: '7510000000000000009',
+      page_id: '1790000000000000001',
+      create_time: 1765000000,
+      // Exactly what /page/lead/mock/create/ returns: plausible name and
+      // number, placeholders everywhere else, and no angle brackets.
+      campaign_name: 'test lead: dummy data for campaign name',
+      adgroup_name: 'test lead: dummy data for ad group name',
+      ad_name: 'test lead: dummy data for ad name',
+      changes: [
+        { field: 'name', value: 'Jane Doe' },
+        { field: 'phone_number', value: '8001000000' },
+        { field: 'Availability', value: 'test lead: dummy data for Availability' },
+      ],
+    },
+  ],
+});
+const testDraft = await mapLeadToDraft(testDelivery[0].inlineLead, testDelivery[0].envelope);
+check("TikTok's test lead is flagged as a test", testDraft.isTest === true, String(testDraft.isTest));
+// TikTok's placeholder name is plausible ("Jane Doe"), so it is kept as sent
+// and the isTest flag is the only thing keeping the lead off a call list.
+check('keeps the name TikTok sent', testDraft.fullName === 'Jane Doe', testDraft.fullName);
+
+// The harder case: a form asking only for a name and a number, so no answer
+// gives it away and only the campaign name does.
+const bareTest = await mapLeadToDraft(
+  {
+    id: '7510000000000000010',
+    campaign_name: 'test lead: dummy data for campaign name',
+    changes: [
+      { field: 'name', value: 'Jane Doe' },
+      { field: 'phone_number', value: '8001000000' },
+    ],
+  },
+  {},
+);
+check('a test lead with no placeholder answers is still caught', bareTest.isTest === true);
+
+check('a real delivery is not flagged', draft.isTest !== true, String(draft.isTest));
+check(
+  "a real campaign whose name merely contains 'test' is not flagged",
+  (await mapLeadToDraft({ id: '1', campaign_name: 'A/B test - Dubai', changes: [
+    { field: 'name', value: 'Ali' }, { field: 'phone_number', value: '0551234567' },
+  ] }, {})).isTest !== true,
+);
+
 const fromApi = await mapLeadToDraft(
   {
     id: '7510000000000000002',

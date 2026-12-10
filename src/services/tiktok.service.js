@@ -25,7 +25,7 @@ import crypto from 'node:crypto';
 import env from '../config/env.js';
 import logger from '../utils/logger.js';
 import { AD_PLATFORM, LEAD_SOURCE } from '../config/constants.js';
-import { extractLeadIdentity } from './leadFields.js';
+import { extractLeadIdentity, isTestValue } from './leadFields.js';
 
 const API = 'https://business-api.tiktok.com/open_api';
 
@@ -248,6 +248,18 @@ function parseCreateTime(raw) {
 }
 
 /**
+ * Does this record carry TikTok's test-lead placeholders in its campaign or ad
+ * names? /page/lead/mock/create/ fills every one of them with "test lead:
+ * dummy data for ...", whatever the form itself asks.
+ *
+ * @param {object} lead
+ * @returns {boolean}
+ */
+function hasPlaceholderNames(lead = {}) {
+  return [lead.campaign_name, lead.adgroup_name, lead.ad_name, lead.page_name].some(isTestValue);
+}
+
+/**
  * Turn a TikTok lead record into the draft shape the Lead model expects.
  *
  * @param {object} lead      the lead object from the webhook or the API
@@ -271,7 +283,18 @@ export async function mapLeadToDraft(lead = {}, envelope = {}) {
     email: identity.email,
     courseRaw: identity.courseRaw,
     branchRaw: identity.branchRaw,
+    countryRaw: identity.countryRaw,
     branch: identity.branch,
+    // Carried through the way Meta's mapper does. Without it, TikTok's own
+    // end-to-end test lead — the one /page/lead/mock/create/ makes — is filed
+    // as a real enquiry and handed to a sales agent to ring. They would be
+    // calling "Jane Doe" on 8001000000.
+    //
+    // The campaign and ad names are checked as well as the answers, because
+    // TikTok's test lead fills those with placeholders unconditionally while
+    // leaving name and phone looking plausible. A form that only asks for a
+    // name and a number would otherwise have nothing to give it away.
+    isTest: identity.isTest || hasPlaceholderNames(lead),
     source: LEAD_SOURCE.TIKTOK,
     meta: {
       network: AD_PLATFORM.TIKTOK,

@@ -100,10 +100,16 @@ const ALIAS_MATCHERS = Object.freeze(
 );
 
 /**
- * The Lead Ads Testing Tool fills every answer with a placeholder rather than
- * real data — "<test lead: dummy data for phone_number>". Those leads must
- * still be stored, so the media buyer can see the plumbing works end to end,
- * but they must never reach an agent's call list.
+ * The testing tools fill answers with a placeholder rather than real data.
+ * Those leads must still be stored, so the media buyer can see the plumbing
+ * works end to end, but they must never reach an agent's call list.
+ *
+ * Meta wraps the placeholder in angle brackets — "<test lead: dummy data for
+ * phone_number>" — and TikTok sends the identical wording bare: "test lead:
+ * dummy data for Availability". The brackets were being required, so TikTok's
+ * own end-to-end test lead read as a real enquiry and would have been given to
+ * an agent to ring. The phrase is what identifies it; the brackets are
+ * decoration.
  *
  * @param {string} value
  * @returns {boolean}
@@ -111,7 +117,7 @@ const ALIAS_MATCHERS = Object.freeze(
 export function isTestValue(value) {
   const v = String(value ?? '').trim();
   if (!v) return false;
-  return /^<.*>$/.test(v) && /test\s*lead|dummy\s*data/i.test(v);
+  return /test\s*lead\s*[::]?\s*dummy\s*data|dummy\s*data\s*for/i.test(v);
 }
 
 /**

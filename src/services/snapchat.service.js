@@ -107,7 +107,11 @@ export async function mapLeadToDraft(lead = {}, envelope = {}) {
     email: identity.email,
     courseRaw: identity.courseRaw,
     branchRaw: identity.branchRaw,
+    countryRaw: identity.countryRaw,
     branch: identity.branch,
+    // As in meta.service.js: a delivery whose answers are placeholders is a
+    // test, and a test must not be handed to an agent to call.
+    isTest: identity.isTest,
     source: LEAD_SOURCE.SNAPCHAT,
     meta: {
       network: AD_PLATFORM.SNAPCHAT,

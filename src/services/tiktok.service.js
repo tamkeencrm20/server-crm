@@ -325,17 +325,13 @@ export async function subscribe(callbackUrl) {
     return { ok: false, message: `TikTok only delivers to https, and this is ${callbackUrl}` };
   }
 
-  // Checked here because TikTok's own answer is the single word "No
-  // permission", which sends people looking at the callback URL, the secret
-  // and the ad account before the actual cause.
-  if ((await hasLeadPermission()) === false) {
-    return {
-      ok: false,
-      needsLeadPermission: true,
-      message:
-        'This token has no Lead Management permission. Add Lead Management to the app in TikTok (Authorization > Scope of permission), then authorize again — a token keeps the permissions it was issued with.',
-    };
-  }
+  // Noted, not enforced. TikTok's permission table does not list
+  // /subscription/subscribe/ under any scope — only /report/subscription/* —
+  // so a token without Lead Management may still be allowed to subscribe, and
+  // refusing here on that guess would block a setup that works. The call goes
+  // out either way; the missing scope is only offered afterwards as the first
+  // thing to check if TikTok says no.
+  const leadScopeMissing = (await hasLeadPermission()) === false;
 
   const body = {
     app_id: env.TIKTOK_APP_ID,
@@ -361,7 +357,14 @@ export async function subscribe(callbackUrl) {
       // value of surfacing it rather than a generic failure.
       const why = refusal(json, 'TikTok would not register the webhook');
       logger.error(`TikTok subscribe refused (${json.code}): ${why}`);
-      return { ok: false, code: json.code, message: why };
+      return {
+        ok: false,
+        code: json.code,
+        needsLeadPermission: leadScopeMissing,
+        message: leadScopeMissing
+          ? `${why} — and this token carries no Lead Management permission, which is the first thing to check. Add it in TikTok, then authorize again.`
+          : why,
+      };
     }
 
     const subscriptionId = json.data?.subscription_id;
@@ -590,6 +593,10 @@ export async function integrationStatus() {
     authorized: Boolean(await readSetting(SETTING_KEYS.TIKTOK_ACCESS_TOKEN)),
     // true, false, or null when the token predates scope recording.
     leadPermission: await hasLeadPermission(),
+    // The ids themselves. Not secret, and the only way to see what the token
+    // was actually issued with — the portal shows what the app asks for, which
+    // is not always what a given token ended up carrying.
+    scopes: await tokenScopes(),
     apiVersion: env.TIKTOK_API_VERSION,
     webhookPath: '/api/tiktok/webhook',
     signatureHeader: 'X-Open-Signature',

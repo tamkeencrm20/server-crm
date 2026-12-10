@@ -362,13 +362,27 @@ check('the exchange still succeeds', partial.ok === true);
 check('but reports the permission is absent', partial.canReadLeads === false);
 check('and hasLeadPermission agrees', (await hasLeadPermission()) === false);
 
-const blocked = await subscribe('https://server-crm.example.app/api/tiktok/webhook');
-check('subscribing is refused before TikTok is called', blocked.ok === false);
-check('and flagged as a permission problem', blocked.needsLeadPermission === true);
+// The call still goes out: TikTok's permission table does not list
+// /subscription/subscribe/ under any scope, so refusing locally on the
+// missing scope would block a setup that may well work.
+let subscribeAttempted = false;
+globalThis.fetch = async () => {
+  subscribeAttempted = true;
+  return { ok: true, json: async () => ({ code: 0, data: { subscription_id: 'sub-2' } }) };
+};
+const allowed = await subscribe('https://server-crm.example.app/api/tiktok/webhook');
+check('subscribing is still attempted without the scope', subscribeAttempted === true);
+check('and succeeds if TikTok allows it', allowed.ok === true, JSON.stringify(allowed));
+
+// But when TikTok does refuse, the missing scope is offered as the lead.
+globalThis.fetch = async () => ({ ok: true, json: async () => ({ code: 40100, message: 'No permission' }) });
+const refused2 = await subscribe('https://server-crm.example.app/api/tiktok/webhook');
+check('a refusal keeps TikTok’s own wording', /No permission/.test(refused2.message), refused2.message);
+check('and flags the missing scope as the first thing to check', refused2.needsLeadPermission === true);
 check(
-  'with a message naming the permission and the re-authorization',
-  /Lead Management/.test(blocked.message) && /authorize again/.test(blocked.message),
-  blocked.message,
+  'naming the permission and the re-authorization',
+  /Lead Management/.test(refused2.message) && /authorize again/.test(refused2.message),
+  refused2.message,
 );
 
 globalThis.fetch = async () => ({

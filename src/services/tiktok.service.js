@@ -174,6 +174,39 @@ function refusal(json, fallback) {
 }
 
 /**
+ * The permission a lead integration cannot work without.
+ *
+ * TikTok groups permissions in three levels, and leads are not a corner of
+ * "Ad Account Management" or "Ads Management" as one would reasonably guess —
+ * Lead Management is a first-level permission of its own, with Leads Retrieval
+ * and Test Leads beneath it. An app holding every other permission in the list
+ * still cannot subscribe to a single lead, and TikTok says only "No permission"
+ * when it tries. That error names neither the permission nor the fix.
+ *
+ * A token's permissions are fixed when it is issued, so adding the scope in
+ * the portal changes nothing until the app is authorized again — which is the
+ * second thing the bare error fails to say.
+ */
+export const LEAD_MANAGEMENT_SCOPE = 12000000;
+
+/** The scope ids the stored token carries, as learned at authorization. */
+export async function tokenScopes() {
+  const raw = await readSetting(SETTING_KEYS.TIKTOK_SCOPE);
+  if (!raw) return [];
+  return raw.split(',').map(Number).filter(Number.isFinite);
+}
+
+/**
+ * Can the token we hold actually subscribe to leads?
+ * @returns {Promise<boolean|null>} null when we have no scope list to judge by
+ */
+export async function hasLeadPermission() {
+  const scopes = await tokenScopes();
+  if (scopes.length === 0) return null;
+  return scopes.includes(LEAD_MANAGEMENT_SCOPE);
+}
+
+/**
  * The access token, preferring the one the app obtained for itself.
  *
  * The environment variable stays supported as a fallback, but it is the
@@ -234,6 +267,12 @@ export async function authorize(authCode) {
 
     await writeSetting(SETTING_KEYS.TIKTOK_ACCESS_TOKEN, json.access_token);
 
+    // The reply lists what the token may actually do. Keeping it turns the
+    // next failure from "No permission" into a sentence naming the permission
+    // and the fix, before anyone presses a second button.
+    const scopes = (json.scope ?? []).map(Number).filter(Number.isFinite);
+    await writeSetting(SETTING_KEYS.TIKTOK_SCOPE, scopes.join(','));
+
     // TikTok names the ad accounts the token can reach. Taking the first saves
     // the operator looking it up, and taking it from the token guarantees the
     // two agree — a token for one account and an id for another fails later,
@@ -243,10 +282,12 @@ export async function authorize(authCode) {
       await writeSetting(SETTING_KEYS.TIKTOK_ADVERTISER_ID, advertiserIds[0]);
     }
 
+    const canReadLeads = scopes.includes(LEAD_MANAGEMENT_SCOPE);
     logger.info(
-      `TikTok authorized — token stored, ${advertiserIds.length} ad account(s): ${advertiserIds.join(', ')}`,
+      `TikTok authorized — token stored, ${advertiserIds.length} ad account(s): ${advertiserIds.join(', ')}` +
+        (canReadLeads ? '' : ' — WITHOUT Lead Management, so leads cannot be subscribed'),
     );
-    return { ok: true, advertiserIds };
+    return { ok: true, advertiserIds, canReadLeads, scopes };
   } catch (err) {
     logger.error('TikTok authorize threw', err);
     return { ok: false, message: err.message };
@@ -282,6 +323,18 @@ export async function subscribe(callbackUrl) {
   }
   if (!/^https:\/\//.test(callbackUrl)) {
     return { ok: false, message: `TikTok only delivers to https, and this is ${callbackUrl}` };
+  }
+
+  // Checked here because TikTok's own answer is the single word "No
+  // permission", which sends people looking at the callback URL, the secret
+  // and the ad account before the actual cause.
+  if ((await hasLeadPermission()) === false) {
+    return {
+      ok: false,
+      needsLeadPermission: true,
+      message:
+        'This token has no Lead Management permission. Add Lead Management to the app in TikTok (Authorization > Scope of permission), then authorize again — a token keeps the permissions it was issued with.',
+    };
   }
 
   const body = {
@@ -535,6 +588,8 @@ export async function integrationStatus() {
     // Which of the two routes the token came by, so the page can say whether
     // the app holds its own authorization or is leaning on a pasted value.
     authorized: Boolean(await readSetting(SETTING_KEYS.TIKTOK_ACCESS_TOKEN)),
+    // true, false, or null when the token predates scope recording.
+    leadPermission: await hasLeadPermission(),
     apiVersion: env.TIKTOK_API_VERSION,
     webhookPath: '/api/tiktok/webhook',
     signatureHeader: 'X-Open-Signature',

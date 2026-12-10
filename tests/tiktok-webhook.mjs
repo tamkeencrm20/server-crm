@@ -339,6 +339,58 @@ check('an empty code never reaches TikTok', (await authorize('   ')).ok === fals
 await Setting.deleteMany({ key: { $in: Object.values(SETTING_KEYS) } });
 globalThis.fetch = realFetch;
 
+console.log('\nLead Management — the permission TikTok will not name');
+
+const { hasLeadPermission, LEAD_MANAGEMENT_SCOPE } = await import('../src/services/tiktok.service.js');
+
+await Setting.deleteMany({ key: { $in: Object.values(SETTING_KEYS) } });
+check('unknown before any authorization', (await hasLeadPermission()) === null);
+
+// A token issued with everything except leads — exactly the case that
+// produced a bare "No permission" with nothing to act on.
+globalThis.fetch = async () => ({
+  ok: true,
+  json: async () => ({
+    code: 0,
+    access_token: 'token-without-leads',
+    advertiser_ids: ['7294007054025697382'],
+    scope: [1, 2, 3, 4, 5, 6, 7, 8, 9],
+  }),
+});
+const partial = await authorize('code-a');
+check('the exchange still succeeds', partial.ok === true);
+check('but reports the permission is absent', partial.canReadLeads === false);
+check('and hasLeadPermission agrees', (await hasLeadPermission()) === false);
+
+const blocked = await subscribe('https://server-crm.example.app/api/tiktok/webhook');
+check('subscribing is refused before TikTok is called', blocked.ok === false);
+check('and flagged as a permission problem', blocked.needsLeadPermission === true);
+check(
+  'with a message naming the permission and the re-authorization',
+  /Lead Management/.test(blocked.message) && /authorize again/.test(blocked.message),
+  blocked.message,
+);
+
+globalThis.fetch = async () => ({
+  ok: true,
+  json: async () => ({
+    code: 0,
+    access_token: 'token-with-leads',
+    advertiser_ids: ['7294007054025697382'],
+    scope: [1, 2, LEAD_MANAGEMENT_SCOPE],
+  }),
+});
+const full = await authorize('code-b');
+check('re-authorizing with the scope flips it', full.canReadLeads === true);
+check('and hasLeadPermission agrees', (await hasLeadPermission()) === true);
+check('the new token replaced the old one', (await accessToken()) === 'token-with-leads');
+
+const st2 = await integrationStatus();
+check('status carries the permission for the page', st2.leadPermission === true);
+
+await Setting.deleteMany({ key: { $in: Object.values(SETTING_KEYS) } });
+globalThis.fetch = realFetch;
+
 console.log('\nRouting — the subscribe routes exist only where they apply');
 
 const { tiktokRouter, snapchatRouter } = await import('../src/modules/platforms/index.js');

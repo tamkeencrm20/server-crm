@@ -30,6 +30,8 @@ const settingSchema = new mongoose.Schema(
 export const SETTING_KEYS = Object.freeze({
   TIKTOK_ACCESS_TOKEN: 'tiktok.accessToken',
   TIKTOK_ADVERTISER_ID: 'tiktok.advertiserId',
+  /** Comma-joined scope ids the token actually carries. Not a secret. */
+  TIKTOK_SCOPE: 'tiktok.scope',
 });
 
 /**

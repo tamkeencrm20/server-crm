@@ -174,7 +174,15 @@ export function createPlatformRouter({ platform, signatureHeader, service, extra
         asyncHandler(async (req, res) => {
           const result = await service.authorize(req.body.authCode);
           if (!result.ok) throw badRequest(result.message ?? `${label} refused the authorization`);
-          res.json({ success: true, data: { advertiserIds: result.advertiserIds ?? [] } });
+          res.json({
+            success: true,
+            data: {
+              advertiserIds: result.advertiserIds ?? [],
+              // Reported so the page can warn immediately rather than let the
+              // operator discover it from a bare "No permission" two steps on.
+              canReadLeads: result.canReadLeads,
+            },
+          });
         }),
       );
     }

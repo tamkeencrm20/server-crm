@@ -30,6 +30,9 @@ const settingSchema = new mongoose.Schema(
 export const SETTING_KEYS = Object.freeze({
   TIKTOK_ACCESS_TOKEN: 'tiktok.accessToken',
   TIKTOK_ADVERTISER_ID: 'tiktok.advertiserId',
+  // Every ad account the token reaches. A subscription covers one account,
+  // so a centre running a campaign per branch needs one per account.
+  TIKTOK_ADVERTISER_IDS: 'tiktok.advertiserIds',
   /** Comma-joined scope ids the token actually carries. Not a secret. */
   TIKTOK_SCOPE: 'tiktok.scope',
 });

@@ -25,7 +25,7 @@ import crypto from 'node:crypto';
 import env from '../config/env.js';
 import logger from '../utils/logger.js';
 import { AD_PLATFORM, LEAD_SOURCE } from '../config/constants.js';
-import { extractLeadIdentity, isTestValue } from './leadFields.js';
+import { resolveBranch, extractLeadIdentity, isTestValue } from './leadFields.js';
 import { SETTING_KEYS, readSetting, writeSetting } from '../models/Setting.js';
 
 const API = 'https://business-api.tiktok.com/open_api';
@@ -241,6 +241,25 @@ export async function advertiserId() {
 }
 
 /**
+ * Every ad account the token reaches, newest authorization first.
+ *
+ * Falls back to the single configured account so a deployment that has not
+ * re-authorized since this was added still subscribes the one it knows.
+ *
+ * @returns {Promise<string[]>}
+ */
+export async function advertiserIds() {
+  const stored = await readSetting(SETTING_KEYS.TIKTOK_ADVERTISER_IDS);
+  const ids = String(stored ?? '')
+    .split(',')
+    .map((id) => id.trim())
+    .filter(Boolean);
+  if (ids.length > 0) return ids;
+  const single = await advertiserId();
+  return single ? [single] : [];
+}
+
+/**
  * Trade the one-hour `auth_code` from the advertiser authorization redirect
  * for a long-term access token, and keep the result.
  *
@@ -297,6 +316,12 @@ export async function authorize(authCode) {
     // confusingly, at the first lead rather than here.
     const advertiserIds = (json.advertiser_ids ?? []).map(String);
     if (advertiserIds.length > 0) {
+      // All of them, not just the first. A subscription covers one ad
+      // account, so a centre running a campaign per branch out of separate
+      // accounts needs one subscription each — and subscribing only the
+      // first leaves the other campaigns silently undelivered while the page
+      // shows green.
+      await writeSetting(SETTING_KEYS.TIKTOK_ADVERTISER_IDS, advertiserIds.join(','));
       await writeSetting(SETTING_KEYS.TIKTOK_ADVERTISER_ID, advertiserIds[0]);
     }
 
@@ -351,47 +376,75 @@ export async function subscribe(callbackUrl) {
   // thing to check if TikTok says no.
   const leadScopeMissing = (await hasLeadPermission()) === false;
 
-  const body = {
-    app_id: env.TIKTOK_APP_ID,
-    secret: env.TIKTOK_APP_SECRET,
-    subscribe_entity: 'LEAD',
-    callback_url: callbackUrl,
-    subscription_detail: {
-      access_token: await accessToken(),
-      advertiser_id: await advertiserId(),
-    },
-  };
-
-  try {
-    const res = await fetch(`${API}/${env.TIKTOK_API_VERSION}/subscription/subscribe/`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    });
-    const json = await readJson(res);
-
-    if (json.code !== 0) {
-      // TikTok's own wording names the field at fault, which is the whole
-      // value of surfacing it rather than a generic failure.
-      const why = refusal(json, 'TikTok would not register the webhook');
-      logger.error(`TikTok subscribe refused (${json.code}): ${why}`);
-      return {
-        ok: false,
-        code: json.code,
-        needsLeadPermission: leadScopeMissing,
-        message: leadScopeMissing
-          ? `${why} — and this token carries no Lead Management permission, which is the first thing to check. Add it in TikTok, then authorize again.`
-          : why,
-      };
-    }
-
-    const subscriptionId = json.data?.subscription_id;
-    logger.info(`TikTok leads subscribed to ${callbackUrl} (subscription ${subscriptionId})`);
-    return { ok: true, subscriptionId };
-  } catch (err) {
-    logger.error('TikTok subscribe threw', err);
-    return { ok: false, message: err.message };
+  const accounts = await advertiserIds();
+  if (accounts.length === 0) {
+    return { ok: false, message: 'No ad account on file — authorize first' };
   }
+
+  const token = await accessToken();
+  const results = [];
+
+  for (const advertiser of accounts) {
+    const body = {
+      app_id: env.TIKTOK_APP_ID,
+      secret: env.TIKTOK_APP_SECRET,
+      subscribe_entity: 'LEAD',
+      callback_url: callbackUrl,
+      subscription_detail: { access_token: token, advertiser_id: advertiser },
+    };
+
+    try {
+      const res = await fetch(`${API}/${env.TIKTOK_API_VERSION}/subscription/subscribe/`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      const json = await readJson(res);
+
+      if (json.code !== 0) {
+        // TikTok's own wording names the field at fault, which is the whole
+        // value of surfacing it rather than a generic failure.
+        const why = refusal(json, 'TikTok would not register the webhook');
+        logger.error(`TikTok subscribe refused for ${advertiser} (${json.code}): ${why}`);
+        results.push({ advertiserId: advertiser, ok: false, code: json.code, message: why });
+        continue;
+      }
+
+      const subscriptionId = json.data?.subscription_id;
+      logger.info(`TikTok leads subscribed for ${advertiser} -> ${callbackUrl} (${subscriptionId})`);
+      results.push({ advertiserId: advertiser, ok: true, subscriptionId });
+    } catch (err) {
+      logger.error(`TikTok subscribe threw for ${advertiser}`, err);
+      results.push({ advertiserId: advertiser, ok: false, message: err.message });
+    }
+  }
+
+  const subscribed = results.filter((r) => r.ok);
+  const failed = results.filter((r) => !r.ok);
+
+  // Partial success is reported as success with the failures named, not as a
+  // flat failure. One ad account refusing should not hide that three others
+  // are now delivering, and it should not look like nothing happened.
+  if (subscribed.length === 0) {
+    const why = failed[0]?.message ?? 'TikTok would not register the webhook';
+    return {
+      ok: false,
+      results,
+      needsLeadPermission: leadScopeMissing,
+      message: leadScopeMissing
+        ? `${why} — and this token carries no Lead Management permission, which is the first thing to check. Add it in TikTok, then authorize again.`
+        : why,
+    };
+  }
+
+  return {
+    ok: true,
+    results,
+    subscriptionId: subscribed[0].subscriptionId,
+    subscribedCount: subscribed.length,
+    totalCount: results.length,
+    failures: failed.map((f) => `${f.advertiserId}: ${f.message}`),
+  };
 }
 
 /**
@@ -648,6 +701,49 @@ export async function createTestLead(pageId) {
 }
 
 /**
+ * The branch a TikTok Instant Form belongs to.
+ *
+ * Tamkeen runs a form per branch, so the form is what says Ajman or Dubai —
+ * not the campaign name, which gets renamed, and not the ad account, which
+ * may hold several branches.
+ *
+ * Two ways, in order:
+ *
+ *  1. TIKTOK_FORM_BRANCHES, a JSON object of page id to branch, for when the
+ *     form's name says nothing useful.
+ *  2. The form's own name. A centre that names a form "تسجيل — عجمان" has
+ *     already written the mapping down, and making them repeat it in an
+ *     environment variable is a second place to keep correct.
+ *
+ * Both are matched the way a form answer is — by code, name or city, in
+ * either language — so "عجمان" and "ajman" are the same answer.
+ *
+ * Returns null rather than a guess: an unassigned lead is recoverable, a lead
+ * sent to the wrong emirate is a wasted call and an annoyed customer.
+ *
+ * @param {string} [pageId]
+ * @param {string} [pageName]
+ * @returns {Promise<{branch: object, via: string}|null>}
+ */
+export async function branchForForm(pageId, pageName) {
+  const configured = pageId ? env.tiktokFormBranches[String(pageId)] : undefined;
+  if (configured) {
+    const branch = await resolveBranch(configured);
+    if (branch) return { branch, via: 'TIKTOK_FORM_BRANCHES' };
+    logger.warn(
+      `TIKTOK_FORM_BRANCHES maps form ${pageId} to "${configured}", which matches no active branch`,
+    );
+  }
+
+  if (pageName) {
+    const branch = await resolveBranch(pageName);
+    if (branch) return { branch, via: 'form name' };
+  }
+
+  return null;
+}
+
+/**
  * Turn a TikTok lead record into the draft shape the Lead model expects.
  *
  * @param {object} lead      the lead object from the webhook or the API
@@ -665,6 +761,22 @@ export async function mapLeadToDraft(lead = {}, envelope = {}) {
   const leadId = String(lead.lead_id ?? lead.id ?? envelope.leadId ?? '');
   const createdRaw = lead.create_time ?? lead.created_time ?? envelope.createTime;
 
+  const formId = lead.page_id ?? lead.form_id ?? envelope.pageId;
+  const formName = lead.page_name ?? lead.form_name ?? envelope.pageName;
+
+  // The customer's own answer wins. They know which branch they want better
+  // than the form they happened to tap, and overriding it would quietly move
+  // someone who asked for Dubai to Ajman.
+  let branch = identity.branch;
+  let branchVia = branch ? 'form answer' : undefined;
+  if (!branch) {
+    const matched = await branchForForm(formId, formName);
+    if (matched) {
+      branch = matched.branch._id;
+      branchVia = matched.via;
+    }
+  }
+
   return {
     fullName: identity.fullName,
     phone: identity.phone,
@@ -672,7 +784,7 @@ export async function mapLeadToDraft(lead = {}, envelope = {}) {
     courseRaw: identity.courseRaw,
     branchRaw: identity.branchRaw,
     countryRaw: identity.countryRaw,
-    branch: identity.branch,
+    branch,
     // Carried through the way Meta's mapper does. Without it, TikTok's own
     // end-to-end test lead — the one /page/lead/mock/create/ makes — is filed
     // as a real enquiry and handed to a sales agent to ring. They would be
@@ -689,8 +801,11 @@ export async function mapLeadToDraft(lead = {}, envelope = {}) {
       // Namespaced so a TikTok id can never collide with a Meta one in the
       // unique index that guards against duplicate delivery.
       leadgenId: leadId ? `tiktok:${leadId}` : undefined,
-      formId: lead.page_id ?? lead.form_id ?? envelope.pageId,
-      formName: lead.page_name ?? lead.form_name,
+      formId,
+      formName,
+      // Recorded so a lead in the wrong branch can be traced to the rule that
+      // put it there, instead of being argued about.
+      branchVia,
       adId: lead.ad_id ?? envelope.adId,
       adName: lead.ad_name,
       campaignId: lead.campaign_id,

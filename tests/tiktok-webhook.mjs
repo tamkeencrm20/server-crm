@@ -300,7 +300,9 @@ globalThis.fetch = realFetch;
 
 console.log('\nAuthorize — the auth_code is traded for a token the app keeps');
 
-const { authorize, accessToken, advertiserId, integrationStatus } = await import('../src/services/tiktok.service.js');
+const { authorize, accessToken, advertiserId, advertiserIds, integrationStatus } = await import(
+  '../src/services/tiktok.service.js',
+);
 const { default: Setting, SETTING_KEYS } = await import('../src/models/Setting.js');
 
 await Setting.deleteMany({ key: { $in: Object.values(SETTING_KEYS) } });
@@ -534,6 +536,108 @@ check('a form must be chosen', (await createTestLead('')).ok === false);
 
 await Setting.deleteMany({ key: { $in: Object.values(SETTING_KEYS) } });
 globalThis.fetch = realFetch;
+
+console.log('\nEvery ad account gets its own subscription');
+
+await Setting.deleteMany({ key: { $in: Object.values(SETTING_KEYS) } });
+globalThis.fetch = async () => ({
+  ok: true,
+  text: async () =>
+    '{"code":0,"access_token":"tok","advertiser_ids":' +
+    '[7294007054025697382,7299488105994650123,7477973176601952456,7542868479486788789],' +
+    '"scope":[12000000]}',
+});
+const four = await authorize('code-four');
+check('all four ad accounts come back', four.advertiserIds.length === 4);
+check('and all four are stored', (await advertiserIds()).length === 4);
+
+const subscribedFor = [];
+globalThis.fetch = async (url, init) => {
+  subscribedFor.push(JSON.parse(init.body).subscription_detail.advertiser_id);
+  return { ok: true, text: async () => '{"code":0,"data":{"subscription_id":"sub-x"}}' };
+};
+const all = await subscribe('https://server-crm.example.app/api/tiktok/webhook');
+check('one subscription per account, not just the first', subscribedFor.length === 4, String(subscribedFor.length));
+check('covering every account', subscribedFor.includes('7542868479486788789'), subscribedFor.join(','));
+check('ids are not truncated on the way out', subscribedFor.every((i) => !i.endsWith('000')));
+check('and it reports the count', all.subscribedCount === 4 && all.totalCount === 4);
+
+// One account refusing must not hide three that now work.
+let nth = 0;
+globalThis.fetch = async () => {
+  nth += 1;
+  return nth === 2
+    ? { ok: true, text: async () => '{"code":40002,"message":"No permission"}' }
+    : { ok: true, text: async () => '{"code":0,"data":{"subscription_id":"sub-y"}}' };
+};
+const partialSub = await subscribe('https://server-crm.example.app/api/tiktok/webhook');
+check('a partial result still counts as success', partialSub.ok === true);
+check('three of four subscribed', partialSub.subscribedCount === 3, String(partial.subscribedCount));
+check('and the one that refused is named', partialSub.failures.length === 1, JSON.stringify(partialSub.failures));
+
+globalThis.fetch = async () => ({ ok: true, text: async () => '{"code":40002,"message":"No permission"}' });
+const none = await subscribe('https://server-crm.example.app/api/tiktok/webhook');
+check('all refusing is a failure', none.ok === false);
+
+await Setting.deleteMany({ key: { $in: Object.values(SETTING_KEYS) } });
+globalThis.fetch = realFetch;
+
+console.log('\nA form per branch routes the lead');
+
+const Branch = (await import('../src/models/Branch.js')).default;
+
+// Matched against whatever branches this database actually holds, by city
+// rather than by a fixture's id: the point is that a lead lands in the right
+// emirate, not that it lands on a document this test made.
+const named = (doc) => [doc?.name?.ar, doc?.name?.en, doc?.city?.ar, doc?.city?.en].join(' ');
+const landedIn = async (draft) => named(await Branch.findById(draft.branch).lean());
+
+const haveAjman = await Branch.findOne({ isActive: true, $or: [{ 'city.en': /ajman/i }, { 'name.ar': /عجمان/ }] }).lean();
+const haveDubai = await Branch.findOne({ isActive: true, $or: [{ 'city.en': /dubai/i }, { 'name.ar': /دبي/ }] }).lean();
+
+if (!haveAjman || !haveDubai) {
+  console.log('  (skipped — this database has no Ajman/Dubai branches to route to)');
+} else {
+  const byName = await mapLeadToDraft({
+    lead_id: '7400000000000001234',
+    page_id: '7311119999922223333',
+    page_name: 'تسجيل اهتمام — فرع عجمان',
+    changes: [{ field: 'name', value: 'سارة' }, { field: 'phone_number', value: '0501234567' }],
+  });
+  check('a form named for a branch routes there', /عجمان|Ajman/i.test(await landedIn(byName)));
+  check('and records which rule decided', byName.meta.branchVia === 'form name', byName.meta.branchVia);
+
+  const dubaiLead = await mapLeadToDraft({
+    lead_id: '7400000000000001235',
+    page_id: '7311119999922224444',
+    page_name: 'Dubai branch — enquiry',
+    changes: [{ field: 'name', value: 'Omar' }, { field: 'phone_number', value: '0507654321' }],
+  });
+  check('the other branch is not confused with it', /دبي|Dubai/i.test(await landedIn(dubaiLead)));
+  check('the two forms do not land together', String(byName.branch) !== String(dubaiLead.branch));
+
+  const nameless = await mapLeadToDraft({
+    lead_id: '7400000000000001236',
+    page_id: '7311119999922225555',
+    page_name: 'Lead form copy 2',
+    changes: [{ field: 'name', value: 'Ali' }, { field: 'phone_number', value: '0509999999' }],
+  });
+  check('an unmatched form is left unassigned, not guessed', !nameless.branch, String(nameless.branch));
+
+  // The customer's own answer outranks the form they happened to tap.
+  const answered = await mapLeadToDraft({
+    lead_id: '7400000000000001237',
+    page_id: '7311119999922223333',
+    page_name: 'تسجيل اهتمام — فرع عجمان',
+    changes: [
+      { field: 'name', value: 'هند' },
+      { field: 'phone_number', value: '0501112222' },
+      { field: 'الإمارة', value: 'دبي' },
+    ],
+  });
+  check('the customer asking for Dubai beats an Ajman form', /دبي|Dubai/i.test(await landedIn(answered)));
+  check('noted as the answer, not the form', answered.meta.branchVia === 'form answer');
+}
 
 console.log('\nRouting — the subscribe routes exist only where they apply');
 

@@ -47,6 +47,7 @@ const schema = z.object({
    * came from is the reliable answer.
    */
   META_PAGE_BRANCHES: z.string().optional(),
+  TIKTOK_FORM_BRANCHES: z.string().optional(),
 
   /**
    * Where this server is reachable from the public internet, without a
@@ -174,6 +175,7 @@ export const env = Object.freeze({
   metaAppSecrets: metaSecrets(raw),
   metaPageTokens: jsonMap(raw.META_PAGE_TOKENS, 'META_PAGE_TOKENS'),
   metaPageBranches: jsonMap(raw.META_PAGE_BRANCHES, 'META_PAGE_BRANCHES'),
+  tiktokFormBranches: jsonMap(raw.TIKTOK_FORM_BRANCHES, 'TIKTOK_FORM_BRANCHES'),
   metaConfigured: Boolean(metaSecrets(raw).length > 0 && raw.META_VERIFY_TOKEN),
   // The app secret alone decides whether TikTok deliveries can be trusted;
   // the verify token guards a route TikTok never calls, so it is not required.

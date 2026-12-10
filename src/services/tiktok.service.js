@@ -174,6 +174,24 @@ function refusal(json, fallback) {
 }
 
 /**
+ * Read a TikTok response without losing the ends of its ids.
+ *
+ * Every id TikTok issues is nineteen digits and arrives as a bare JSON number,
+ * which is past 2^53: res.json() silently rounds 7294007054025697382 down to
+ * 7294007054025697000. parseBody was written for the webhook and should have
+ * been used here too. It was not, so authorizing stored an advertiser id that
+ * does not exist, and subscribing with it was answered "No permission" — true,
+ * and about an account nobody owns.
+ *
+ * @param {Response} res
+ * @returns {Promise<object>}
+ */
+async function readJson(res) {
+  const text = await res.text();
+  return parseBody(text, {});
+}
+
+/**
  * The permission a lead integration cannot work without.
  *
  * TikTok groups permissions in three levels, and leads are not a corner of
@@ -257,7 +275,7 @@ export async function authorize(authCode) {
         code,
       }),
     });
-    const json = await res.json();
+    const json = await readJson(res);
 
     if (json.code !== 0 || !json.access_token) {
       const why = refusal(json, 'TikTok would not accept that auth_code');
@@ -350,7 +368,7 @@ export async function subscribe(callbackUrl) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     });
-    const json = await res.json();
+    const json = await readJson(res);
 
     if (json.code !== 0) {
       // TikTok's own wording names the field at fault, which is the whole
@@ -398,7 +416,7 @@ export async function getSubscriptions() {
 
   try {
     const res = await fetch(`${API}/${env.TIKTOK_API_VERSION}/subscription/get/?${query}`);
-    const json = await res.json();
+    const json = await readJson(res);
 
     if (json.code !== 0) return { ok: false, code: json.code, message: json.message };
     return { ok: true, subscriptions: json.data?.list ?? json.data?.subscriptions ?? [] };
@@ -454,7 +472,7 @@ export async function fetchLead(leadId, scope = {}) {
 
   try {
     const res = await fetch(url, { headers: { 'Access-Token': token } });
-    const body = await res.json();
+    const body = await readJson(res);
 
     // TikTok answers 200 with a non-zero `code` on failure rather than an HTTP error.
     if (!res.ok || body.code !== 0) {

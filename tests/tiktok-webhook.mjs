@@ -248,7 +248,7 @@ const realFetch = globalThis.fetch;
 let sent = null;
 globalThis.fetch = async (url, init) => {
   sent = { url: String(url), init };
-  return { ok: true, json: async () => ({ code: 0, data: { subscription_id: 'sub-1' } }) };
+  return { ok: true, text: async () => JSON.stringify({ code: 0, data: { subscription_id: 'sub-1' } }) };
 };
 
 const CALLBACK = 'https://server-crm.example.app/api/tiktok/webhook';
@@ -274,11 +274,11 @@ const insecure = await subscribe('http://server-crm.example.app/api/tiktok/webho
 check('refuses a plain-http callback', insecure.ok === false, JSON.stringify(insecure));
 check('and does not call TikTok to find that out', sent === null);
 
-globalThis.fetch = async () => ({ ok: true, json: async () => ({ code: 40002, message: 'Invalid advertiser_id' }) });
+globalThis.fetch = async () => ({ ok: true, text: async () => JSON.stringify({ code: 40002, message: 'Invalid advertiser_id' }) });
 const refused = await subscribe(CALLBACK);
 check("surfaces TikTok's own refusal message", refused.ok === false && refused.message === 'Invalid advertiser_id', JSON.stringify(refused));
 
-globalThis.fetch = async () => ({ ok: true, json: async () => ({ code: 0, data: { list: [{ callback_url: CALLBACK }] } }) });
+globalThis.fetch = async () => ({ ok: true, text: async () => JSON.stringify({ code: 0, data: { list: [{ callback_url: CALLBACK }] } }) });
 const subs = await getSubscriptions();
 check('reads back the registered subscriptions', subs.ok === true && subs.subscriptions.length === 1);
 
@@ -295,7 +295,7 @@ globalThis.fetch = async (url, init) => {
   sent = { url: String(url), init };
   return {
     ok: true,
-    json: async () => ({
+    text: async () => JSON.stringify({
       code: 0,
       access_token: 'long-term-token',
       token_type: 'Bearer',
@@ -325,7 +325,7 @@ check('status reports authorized', st.authorized === true && st.accessTokenConfi
 
 globalThis.fetch = async () => ({
   ok: true,
-  json: async () => ({ code: 40001, message: 'Auth code is invalid or expired' }),
+  text: async () => JSON.stringify({ code: 40001, message: 'Auth code is invalid or expired' }),
 });
 const stale = await authorize('used-already');
 check(
@@ -350,7 +350,7 @@ check('unknown before any authorization', (await hasLeadPermission()) === null);
 // produced a bare "No permission" with nothing to act on.
 globalThis.fetch = async () => ({
   ok: true,
-  json: async () => ({
+  text: async () => JSON.stringify({
     code: 0,
     access_token: 'token-without-leads',
     advertiser_ids: ['7294007054025697382'],
@@ -368,14 +368,14 @@ check('and hasLeadPermission agrees', (await hasLeadPermission()) === false);
 let subscribeAttempted = false;
 globalThis.fetch = async () => {
   subscribeAttempted = true;
-  return { ok: true, json: async () => ({ code: 0, data: { subscription_id: 'sub-2' } }) };
+  return { ok: true, text: async () => JSON.stringify({ code: 0, data: { subscription_id: 'sub-2' } }) };
 };
 const allowed = await subscribe('https://server-crm.example.app/api/tiktok/webhook');
 check('subscribing is still attempted without the scope', subscribeAttempted === true);
 check('and succeeds if TikTok allows it', allowed.ok === true, JSON.stringify(allowed));
 
 // But when TikTok does refuse, the missing scope is offered as the lead.
-globalThis.fetch = async () => ({ ok: true, json: async () => ({ code: 40100, message: 'No permission' }) });
+globalThis.fetch = async () => ({ ok: true, text: async () => JSON.stringify({ code: 40100, message: 'No permission' }) });
 const refused2 = await subscribe('https://server-crm.example.app/api/tiktok/webhook');
 check('a refusal keeps TikTok’s own wording', /No permission/.test(refused2.message), refused2.message);
 check('and flags the missing scope as the first thing to check', refused2.needsLeadPermission === true);
@@ -387,7 +387,7 @@ check(
 
 globalThis.fetch = async () => ({
   ok: true,
-  json: async () => ({
+  text: async () => JSON.stringify({
     code: 0,
     access_token: 'token-with-leads',
     advertiser_ids: ['7294007054025697382'],
@@ -401,6 +401,40 @@ check('the new token replaced the old one', (await accessToken()) === 'token-wit
 
 const st2 = await integrationStatus();
 check('status carries the permission for the page', st2.leadPermission === true);
+
+await Setting.deleteMany({ key: { $in: Object.values(SETTING_KEYS) } });
+globalThis.fetch = realFetch;
+
+console.log('\nAd account ids survive the oauth reply');
+
+await Setting.deleteMany({ key: { $in: Object.values(SETTING_KEYS) } });
+
+// Exactly what TikTok sends: nineteen-digit ids as bare JSON numbers. Read
+// with res.json() these lose their last three digits, and the account that
+// gets stored does not exist — which TikTok then answers "No permission".
+const REAL_ID = '7294007054025697382';
+globalThis.fetch = async () => ({
+  ok: true,
+  text: async () =>
+    `{"code":0,"message":"OK","access_token":"tok",` +
+    `"advertiser_ids":[${REAL_ID},7299488105994650123],"scope":[1,2,12000000]}`,
+});
+
+check(
+  'the id is past the point JSON numbers stay exact',
+  Number(REAL_ID) > Number.MAX_SAFE_INTEGER,
+);
+check(
+  'res.json() would have corrupted it (the bug being guarded)',
+  String(JSON.parse(`{"a":${REAL_ID}}`).a) === '7294007054025697000',
+);
+
+const exact = await authorize('code-c');
+check('the first ad account comes back whole', exact.advertiserIds[0] === REAL_ID, exact.advertiserIds[0]);
+check('and so does the second', exact.advertiserIds[1] === '7299488105994650123', exact.advertiserIds[1]);
+check('none of them end in the tell-tale 000', exact.advertiserIds.every((i) => !i.endsWith('000')));
+check('the stored ad account is the real one', (await advertiserId()) === REAL_ID);
+check('scopes still read correctly alongside', (await hasLeadPermission()) === true);
 
 await Setting.deleteMany({ key: { $in: Object.values(SETTING_KEYS) } });
 globalThis.fetch = realFetch;

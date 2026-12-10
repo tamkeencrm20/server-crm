@@ -37,7 +37,9 @@ const check = (name, ok, detail = '') => {
 await mongoose.connect(MONGO);
 await import('../src/models/Branch.js');
 
-const { verifySignature, mapLeadToDraft, parseBody } = await import('../src/services/tiktok.service.js');
+const { verifySignature, mapLeadToDraft, parseBody, leadForms, createTestLead } = await import(
+  '../src/services/tiktok.service.js',
+);
 const { extractTikTokDeliveries } = await import('../src/modules/platforms/index.js');
 
 // ---------------------------------------------------------------------------
@@ -243,6 +245,18 @@ console.log('\nSubscription — the server registers its own webhook');
 
 const { subscribe, getSubscriptions } = await import('../src/services/tiktok.service.js');
 
+// Stored settings outrank the environment, so a run that crashed partway
+// through would otherwise leave a token behind and quietly change what the
+// earlier checks are testing. Start from nothing.
+{
+  const mongoose = (await import('mongoose')).default;
+  if (mongoose.connection.readyState === 0) {
+    await mongoose.connect(process.env.MONGO_URI ?? 'mongodb://127.0.0.1:27017/tamkeen_crm');
+  }
+  const { default: Setting, SETTING_KEYS } = await import('../src/models/Setting.js');
+  await Setting.deleteMany({ key: { $in: Object.values(SETTING_KEYS) } });
+}
+
 // Stand in for the network so nothing leaves the machine.
 const realFetch = globalThis.fetch;
 let sent = null;
@@ -435,6 +449,88 @@ check('and so does the second', exact.advertiserIds[1] === '7299488105994650123'
 check('none of them end in the tell-tale 000', exact.advertiserIds.every((i) => !i.endsWith('000')));
 check('the stored ad account is the real one', (await advertiserId()) === REAL_ID);
 check('scopes still read correctly alongside', (await hasLeadPermission()) === true);
+
+await Setting.deleteMany({ key: { $in: Object.values(SETTING_KEYS) } });
+globalThis.fetch = realFetch;
+
+console.log('\nTest leads — the end-to-end check TikTok provides');
+
+await Setting.deleteMany({ key: { $in: Object.values(SETTING_KEYS) } });
+globalThis.fetch = async () => ({
+  ok: true,
+  text: async () =>
+    '{"code":0,"access_token":"tok","advertiser_ids":[7294007054025697382],"scope":[12000000]}',
+});
+await authorize('code-forms');
+
+// Listing the forms.
+let askedUrl = '';
+globalThis.fetch = async (url, init) => {
+  askedUrl = String(url);
+  check('the forms list is a GET', !init || !init.method || init.method === 'GET');
+  return {
+    ok: true,
+    text: async () =>
+      '{"code":0,"data":{"list":[' +
+      '{"page_id":7311119999922223333,"title":"استشارة مجانية","status":"PUBLISHED"},' +
+      '{"page_id":7311119999922224444,"title":"مسودة","status":"EDITED"}]}}',
+  };
+};
+const listed = await leadForms();
+check('the forms come back', listed.ok === true && listed.forms.length === 2);
+check('asked for lead-gen pages', askedUrl.includes('business_type=LEAD_GEN'), askedUrl);
+check('scoped to the ad account', askedUrl.includes('advertiser_id=7294007054025697382'), askedUrl);
+check(
+  'the form id keeps all nineteen digits',
+  listed.forms[0].pageId === '7311119999922223333',
+  listed.forms[0].pageId,
+);
+check('a published form is marked published', listed.forms[0].published === true);
+check('a draft is marked, not hidden', listed.forms[1].published === false);
+
+// Creating one, on a form that already holds a test lead.
+const calls = [];
+globalThis.fetch = async (url, init) => {
+  const u = String(url);
+  calls.push(u.split('/open_api/v1.3')[1] ?? u);
+  if (u.includes('mock/get')) {
+    return { ok: true, text: async () => '{"code":0,"data":{"lead_data":{"lead_id":7400000000000001111}}}' };
+  }
+  if (u.includes('mock/delete')) {
+    const sent = JSON.parse(init.body);
+    check(
+      'the stale test lead is deleted by its full id',
+      sent.lead_id === '7400000000000001111',
+      sent.lead_id,
+    );
+    return { ok: true, text: async () => '{"code":0}' };
+  }
+  const sent = JSON.parse(init.body);
+  check('created against the chosen form', sent.page_id === '7311119999922223333');
+  check('and the right ad account', sent.advertiser_id === '7294007054025697382');
+  check('as an instant-form lead', sent.lead_source === 'INSTANT_FORM');
+  return { ok: true, text: async () => '{"code":0,"data":{"lead_data":{"lead_id":7400000000000009999}}}' };
+};
+const made = await createTestLead('7311119999922223333');
+check('the test lead is created', made.ok === true, JSON.stringify(made));
+check('its id survives whole', made.leadId === '7400000000000009999', made.leadId);
+check('and it reports replacing the old one', made.replaced === true);
+check(
+  'the stale one was cleared before creating — a form holds only one',
+  calls.indexOf('/page/lead/mock/delete/') < calls.indexOf('/page/lead/mock/create/'),
+  calls.join(' then '),
+);
+
+// A refusal is passed on rather than swallowed.
+globalThis.fetch = async (url) =>
+  String(url).includes('mock/get')
+    ? { ok: true, text: async () => '{"code":0,"data":{}}' }
+    : { ok: true, text: async () => '{"code":40002,"message":""}' };
+const denied = await createTestLead('7311119999922223333');
+check('a refusal is reported, not swallowed', denied.ok === false);
+check('and carries the code when the message is blank', /40002/.test(denied.message), denied.message);
+
+check('a form must be chosen', (await createTestLead('')).ok === false);
 
 await Setting.deleteMany({ key: { $in: Object.values(SETTING_KEYS) } });
 globalThis.fetch = realFetch;

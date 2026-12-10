@@ -540,6 +540,114 @@ function hasPlaceholderNames(lead = {}) {
 }
 
 /**
+ * The Instant Forms under the authorized ad account.
+ *
+ * GET /page/get/ with business_type LEAD_GEN, which is how the documentation
+ * says to find a form's page_id. Only published forms can receive a lead, so
+ * the draft ones are marked rather than hidden: a form missing from the list
+ * is a question, a form shown as a draft is an answer.
+ *
+ * @returns {Promise<{ok: boolean, forms?: Array<{pageId: string, title: string, published: boolean}>, message?: string}>}
+ */
+export async function leadForms() {
+  const token = await accessToken();
+  const advertiser = await advertiserId();
+  if (!token) return { ok: false, message: 'Not authorized yet — authorize with an auth_code first' };
+  if (!advertiser) return { ok: false, message: 'No ad account on file — authorize again to pick one up' };
+
+  try {
+    const url = new URL(`${API}/${env.TIKTOK_API_VERSION}/page/get/`);
+    url.searchParams.set('advertiser_id', advertiser);
+    url.searchParams.set('business_type', 'LEAD_GEN');
+    url.searchParams.set('page_size', '100');
+
+    const res = await fetch(url, { headers: { 'Access-Token': token } });
+    const json = await readJson(res);
+    if (json.code !== 0) {
+      const why = refusal(json, 'TikTok would not list the forms');
+      logger.error(`TikTok page/get refused (${json.code}): ${why}`);
+      return { ok: false, code: json.code, message: why };
+    }
+
+    const forms = (json.data?.list ?? []).map((page) => ({
+      pageId: String(page.page_id ?? ''),
+      title: String(page.title ?? '').trim() || 'Untitled form',
+      published: page.status === 'PUBLISHED',
+    }));
+    return { ok: true, forms: forms.filter((f) => f.pageId) };
+  } catch (error) {
+    logger.error(`TikTok page/get failed: ${error.message}`);
+    return { ok: false, message: error.message };
+  }
+}
+
+/**
+ * Put a test lead through the real delivery path.
+ *
+ * This is TikTok's own end-to-end test: it creates a lead that travels the
+ * same route a real one does, webhook included, so a working button proves
+ * the whole chain rather than one link of it. Previewing a form in Ads
+ * Manager does not, which is why "I sent a test and nothing arrived" is not
+ * by itself evidence of a fault.
+ *
+ * A form holds one test lead at a time, so pressing twice would otherwise
+ * fail on the second press. The existing one is cleared first, which makes
+ * the button repeatable — the property that makes it worth having.
+ *
+ * @param {string} pageId  the Instant Form to submit against
+ * @returns {Promise<{ok: boolean, leadId?: string, replaced?: boolean, message?: string}>}
+ */
+export async function createTestLead(pageId) {
+  const token = await accessToken();
+  const advertiser = await advertiserId();
+  const page = String(pageId ?? '').trim();
+  if (!token) return { ok: false, message: 'Not authorized yet — authorize with an auth_code first' };
+  if (!advertiser) return { ok: false, message: 'No ad account on file — authorize again to pick one up' };
+  if (!page) return { ok: false, message: 'Pick a form first' };
+
+  const headers = { 'Access-Token': token, 'Content-Type': 'application/json' };
+  const version = env.TIKTOK_API_VERSION;
+
+  try {
+    // Clear the form's existing test lead, if it has one.
+    let replaced = false;
+    const existingUrl = new URL(`${API}/${version}/page/lead/mock/get/`);
+    existingUrl.searchParams.set('advertiser_id', advertiser);
+    existingUrl.searchParams.set('page_id', page);
+    const existingRes = await fetch(existingUrl, { headers: { 'Access-Token': token } });
+    const existing = await readJson(existingRes);
+    const existingId = existing.data?.lead_data?.lead_id ?? existing.data?.lead_id;
+    if (existing.code === 0 && existingId) {
+      await fetch(`${API}/${version}/page/lead/mock/delete/`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ advertiser_id: advertiser, lead_id: String(existingId) }),
+      });
+      replaced = true;
+    }
+
+    const res = await fetch(`${API}/${version}/page/lead/mock/create/`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ advertiser_id: advertiser, page_id: page, lead_source: 'INSTANT_FORM' }),
+    });
+    const json = await readJson(res);
+    if (json.code !== 0) {
+      const why = refusal(json, 'TikTok would not create a test lead');
+      logger.error(`TikTok mock/create refused (${json.code}): ${why}`);
+      return { ok: false, code: json.code, message: why };
+    }
+
+    const leadId = String(json.data?.lead_data?.lead_id ?? json.data?.lead_id ?? '');
+    logger.info(`TikTok test lead created on form ${page}: ${leadId || '(no id returned)'}`);
+    return { ok: true, leadId, replaced };
+  } catch (error) {
+    logger.error(`TikTok mock/create failed: ${error.message}`);
+    return { ok: false, message: error.message };
+  }
+}
+
+/**
  * Turn a TikTok lead record into the draft shape the Lead model expects.
  *
  * @param {object} lead      the lead object from the webhook or the API

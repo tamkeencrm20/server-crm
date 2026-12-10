@@ -221,6 +221,32 @@ export function createPlatformRouter({ platform, signatureHeader, service, extra
     );
   }
 
+  // TikTok's own end-to-end test. Worth exposing because the obvious way to
+  // test a form — previewing it in Ads Manager — generates no lead and fires
+  // no webhook, so it proves nothing and looks like a failure when it is not.
+  if (service.createTestLead) {
+    router.get(
+      '/forms',
+      requireMediaBuyer,
+      asyncHandler(async (req, res) => {
+        const result = await service.leadForms();
+        if (!result.ok) throw badRequest(result.message ?? `${label} would not list the forms`);
+        res.json({ success: true, data: result });
+      }),
+    );
+
+    router.post(
+      '/test-lead',
+      requireMediaBuyer,
+      validate(z.object({ pageId: z.string().trim().min(1) })),
+      asyncHandler(async (req, res) => {
+        const result = await service.createTestLead(req.body.pageId);
+        if (!result.ok) throw badRequest(result.message ?? `${label} would not create a test lead`);
+        res.json({ success: true, data: result });
+      }),
+    );
+  }
+
   /** Replay one lead by id — the recovery path when a delivery was missed. */
   router.post(
     '/leads/:leadId/sync',

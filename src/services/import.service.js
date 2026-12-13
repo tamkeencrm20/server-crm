@@ -104,7 +104,7 @@ export async function resolveImportTarget(user, requestedBranch, distribute = fa
  */
 export async function importLeads(
   rows,
-  { user, branch: requestedBranch, dryRun = false, distribute = false } = {},
+  { user, branch: requestedBranch, dryRun = false, distribute = false, source } = {},
 ) {
   if (!Array.isArray(rows) || rows.length === 0) throw badRequest('The sheet has no rows');
   if (rows.length > IMPORT_MAX_ROWS) {
@@ -112,6 +112,24 @@ export async function importLeads(
   }
 
   const target = await resolveImportTarget(user, requestedBranch, distribute);
+
+  /*
+    Where these people actually came from, and whether they are an old list.
+
+    "Imported" was the only answer the system had, which made it useless for
+    the one question it gets asked: which channel produced this enrolment.
+    A sheet exported from the old CRM, a stack of walk-in cards and a list
+    bought from an exhibition are three different things, and reporting them
+    as one meant the walk-ins at reception never appeared in any channel
+    figure at all.
+
+    Picking a real source does not make a sheet fresh. Age and origin are
+    different facts: a spreadsheet of last year's walk-ins is still a
+    backlog. Only `distribute` — the uploader saying these are ready to be
+    rung now — takes a batch out of the imported list.
+  */
+  const leadSource = source ?? LEAD_SOURCE.IMPORT;
+  const isCold = !distribute;
 
   // Phone numbers repeated inside the same file, so a sheet that lists someone
   // twice reports the second one rather than racing itself through intake.
@@ -168,10 +186,11 @@ export async function importLeads(
           email: email || undefined,
           courseRaw: courseRaw || undefined,
           branch: target.branchId,
-          source: LEAD_SOURCE.IMPORT,
-          // A spreadsheet is an old list. It goes to the cold pile, where it
-          // can be worked without burying the leads arriving today.
-          isCold: true,
+          source: leadSource,
+          // A spreadsheet is an old list unless the uploader says these are
+          // ready to ring now, so it waits in the imported list where it can
+          // be worked without burying the leads arriving today.
+          isCold,
           // An agent's own upload is stamped with their ownership here rather
           // than run through the distribution engine, so it never enters the
           // rotation and never lands on a colleague.

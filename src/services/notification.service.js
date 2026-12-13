@@ -107,12 +107,28 @@ export function notifyLeadStale(agentId, lead, hours) {
 }
 
 export function notifyLeadEnrolled(recipientIds, lead, agentName) {
+  /*
+    Written for the media buyer as much as the manager.
+
+    "Ali enrolled Mona" told the person who paid for the ad nothing they
+    could use. What they need is which course, what it was worth and which
+    campaign produced it — that is the figure that decides where the next
+    budget goes, and without it the loop between spending and results was
+    never closed inside the CRM at all.
+  */
+  const course = lead.courseRaw || null;
+  const campaign = lead.meta?.campaignName || lead.meta?.formName || null;
+  const value = lead.dealValue > 0 ? lead.dealValue : null;
+
+  const detailAr = [course, value ? `${value} د.إ` : null, campaign].filter(Boolean).join(' · ');
+  const detailEn = [course, value ? `AED ${value}` : null, campaign].filter(Boolean).join(' · ');
+
   return notifyMany(recipientIds, {
     type: NOTIFICATION_TYPE.LEAD_ENROLLED,
-    title: { ar: 'تسجيل جديد 🎉', en: 'New enrolment 🎉' },
+    title: { ar: 'تم التسجيل بنجاح ✅', en: 'Successfully registered ✅' },
     body: {
-      ar: `${agentName} سجّل ${lead.fullName}`,
-      en: `${agentName} enrolled ${lead.fullName}`,
+      ar: `${lead.fullName}${detailAr ? ` — ${detailAr}` : ''}${agentName ? ` · سجّله ${agentName}` : ''}`,
+      en: `${lead.fullName}${detailEn ? ` — ${detailEn}` : ''}${agentName ? ` · by ${agentName}` : ''}`,
     },
     lead: lead._id,
     link: `/leads/${lead._id}`,
@@ -142,13 +158,43 @@ export function notifyLeadArrived(recipientIds, lead, agentName) {
 }
 
 /** A lead's status moved, for everyone other than whoever moved it. */
+/*
+  Status names, for a message a person reads.
+
+  The notification body was printing the enum key — "interested → enrolled"
+  — straight into a bell item an Arabic-speaking agent reads. The frontend
+  locale files hold the real labels, but a notification is written once, on
+  the server, and stored in both languages, so the two it needs live here.
+*/
+const STATUS_AR = Object.freeze({
+  new: 'جديد',
+  contacted: 'تم التواصل',
+  interested: 'مهتم',
+  follow_up: 'متابعة لاحقة',
+  enrolled: 'تم التسجيل',
+  not_interested: 'غير مهتم',
+  no_response: 'لا يرد',
+  closed: 'مغلق',
+});
+
+const STATUS_EN = Object.freeze({
+  new: 'New',
+  contacted: 'Contacted',
+  interested: 'Interested',
+  follow_up: 'Follow up',
+  enrolled: 'Enrolled',
+  not_interested: 'Not interested',
+  no_response: 'No response',
+  closed: 'Closed',
+});
+
 export function notifyStatusChanged(recipientIds, lead, { from, to, actorName }) {
   return notifyMany(recipientIds, {
     type: NOTIFICATION_TYPE.SYSTEM,
     title: { ar: 'تغيّرت حالة عميل', en: 'A lead changed status' },
     body: {
-      ar: `${lead.fullName}: ${from} ← ${to}${actorName ? ` · ${actorName}` : ''}`,
-      en: `${lead.fullName}: ${from} → ${to}${actorName ? ` · ${actorName}` : ''}`,
+      ar: `${lead.fullName}: ${STATUS_AR[from] ?? from} ← ${STATUS_AR[to] ?? to}${actorName ? ` · ${actorName}` : ''}`,
+      en: `${lead.fullName}: ${STATUS_EN[from] ?? from} → ${STATUS_EN[to] ?? to}${actorName ? ` · ${actorName}` : ''}`,
     },
     lead: lead._id,
     link: `/leads/${lead._id}`,

@@ -11,7 +11,7 @@ import {
   notifyLeadEnrolled,
   notifyStatusChanged,
 } from './notification.service.js';
-import { leadWatchers, statusWatchers } from './audience.service.js';
+import { enrolmentWatchers, leadWatchers, statusWatchers } from './audience.service.js';
 import { emitTo, room } from './realtime.js';
 import {
   ACTIVITY_TYPE,
@@ -254,21 +254,18 @@ export async function changeLeadStatus(lead, nextStatus, actor, extra = {}) {
   });
 
   if (WON_STATUSES.includes(nextStatus)) {
-    const watchers = await User.find({
-      $or: [{ role: ROLES.ADMIN }, { role: ROLES.TEAM_LEADER, branch: lead.branch }],
-    })
-      .select('_id')
-      .lean();
-    notifyLeadEnrolled(
-      watchers.map((w) => w._id),
-      lead,
-      actor.name,
-    );
+    // An enrolment is its own event, and it is the one people are waiting
+    // for. The generic "status changed" is suppressed below rather than
+    // sent alongside it: a leader was getting two bell items for the same
+    // moment, and the duller of the two was arriving second.
+    enrolmentWatchers(lead, actor?._id)
+      .then((ids) => notifyLeadEnrolled(ids, lead, actor?.name))
+      .catch((err) => logger.error('Could not notify about an enrolment', err));
+  } else {
+    statusWatchers(lead, actor?._id)
+      .then((ids) => notifyStatusChanged(ids, lead, { from: current, to: nextStatus, actorName: actor?.name }))
+      .catch((err) => logger.error('Could not notify about a status change', err));
   }
-
-  statusWatchers(lead, actor?._id)
-    .then((ids) => notifyStatusChanged(ids, lead, { from: current, to: nextStatus, actorName: actor?.name }))
-    .catch((err) => logger.error('Could not notify about a status change', err));
 
   emitTo([room.branch(String(lead.branch)), room.admins()], 'lead:status', {
     leadId: String(lead._id),

@@ -74,6 +74,35 @@ export async function statusWatchers(lead, actorId) {
   return recipients.filter((id) => String(id) !== String(actorId));
 }
 
+/**
+ * Who hears that a lead actually enrolled.
+ *
+ * The media buyer belongs here and was missing. They are told when a lead
+ * arrives and then never told whether it came to anything, which is the
+ * half of the loop that decides where the next budget goes — the person
+ * who paid for the ad could not find out that it worked without going and
+ * reading the pipeline themselves.
+ *
+ * Built here rather than inline at the call site, which is how the media
+ * buyer came to be left out of it in the first place.
+ *
+ * @param {object} lead
+ * @param {string} [actorId] whoever recorded the enrolment; they know
+ */
+export async function enrolmentWatchers(lead, actorId) {
+  const branch = lead.branch?._id ?? lead.branch;
+
+  const ids = await idsOf({
+    $or: [
+      { role: ROLES.ADMIN },
+      { role: ROLES.TEAM_LEADER, branch },
+      { role: ROLES.MEDIA_BUYER, branch },
+    ],
+  });
+
+  return actorId ? ids.filter((id) => String(id) !== String(actorId)) : ids;
+}
+
 /** Admins and the branch's team leaders: the escalation audience. */
 export async function escalationWatchers(lead) {
   const branch = lead.branch?._id ?? lead.branch;

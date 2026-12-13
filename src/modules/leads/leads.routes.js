@@ -281,6 +281,16 @@ const importSchema = z.object({
    * can answer.
    */
   distribute: z.boolean().optional().default(false),
+
+  /**
+   * Where these people came from, when the uploader knows.
+   *
+   * Left out, every row is stamped "import", which answers nothing: a sheet
+   * from the old CRM, a stack of walk-in cards and an exhibition list all
+   * reported as the same channel, so the walk-ins never showed up in any
+   * channel figure. Naming it puts them where they belong.
+   */
+  source: z.enum(LEAD_SOURCE_VALUES).optional(),
 });
 
 router.post(
@@ -292,6 +302,7 @@ router.post(
       branch: req.body.branch,
       dryRun: req.body.dryRun === true,
       distribute: req.body.distribute === true,
+      source: req.body.source,
     });
     res.status(result.dryRun ? 200 : 201).json({ success: true, data: result });
   }),

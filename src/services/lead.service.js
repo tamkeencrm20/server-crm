@@ -60,11 +60,24 @@ export async function findDuplicate({ phone, metaLeadgenId }) {
  *   the webhook wants a quiet no-op so Meta stops retrying.
  * @returns {Promise<{lead, duplicate: boolean, assignment: object|null}>}
  */
-export async function intakeLead(draft, { autoAssign = true, createdBy, throwOnDuplicate = false, notify = true } = {}) {
-  const existing = await findDuplicate({
-    phone: draft.phone,
-    metaLeadgenId: draft.meta?.leadgenId,
-  });
+export async function intakeLead(
+  draft,
+  { autoAssign = true, createdBy, throwOnDuplicate = false, allowDuplicate = false, notify = true } = {},
+) {
+  /*
+    Skipped when a person has deliberately said this repeat is the point.
+
+    Not the same as `throwOnDuplicate: false`, which merges the enquiry into
+    the lead that already exists — right for a webhook, where a repeat really
+    is the same person asking twice. A trainee enrolling on a second diploma
+    needs a second record, so the lookup is not run at all.
+  */
+  const existing = allowDuplicate
+    ? null
+    : await findDuplicate({
+        phone: draft.phone,
+        metaLeadgenId: draft.meta?.leadgenId,
+      });
 
   if (existing) {
     if (throwOnDuplicate) {

@@ -376,13 +376,16 @@ const createSchema = z.object({
   tags: z.array(z.string().trim()).default([]),
   note: z.string().trim().max(2000).optional(),
   autoAssign: z.boolean().default(true),
+
+  /** Record a second registration for someone already in the CRM. */
+  anotherRegistration: z.boolean().optional(),
 });
 
 router.post(
   '/',
   validate(createSchema),
   asyncHandler(async (req, res) => {
-    const { note, autoAssign, campaignName, ...draft } = req.body;
+    const { note, autoAssign, campaignName, anotherRegistration, ...draft } = req.body;
     if (!draft.email) delete draft.email;
 
     // A hand-entered Facebook lead is still a Facebook lead. Without this the
@@ -404,7 +407,23 @@ router.post(
     const { lead, duplicate } = await intakeLead(draft, {
       autoAssign: req.user.role === ROLES.AGENT ? false : autoAssign,
       createdBy: req.user._id,
-      throwOnDuplicate: true,
+      /*
+        The same number is refused, unless somebody says they mean it.
+
+        Refusing is right by default: two agents ringing one person is how a
+        centre loses them, and the usual cause of a repeated number is a
+        customer enquiring twice. But a trainee who enrols on a second
+        diploma in the same month is not a mistake, and the block made that
+        impossible to record — the customer file was built to show several
+        registrations and nothing could create the second one inside the
+        thirty-day window.
+
+        So the deliberate case gets a door of its own, opened from the
+        customer's own file where the existing registrations are on screen.
+        The accidental case still hits the wall.
+      */
+      throwOnDuplicate: anotherRegistration !== true,
+      allowDuplicate: anotherRegistration === true,
     });
 
     // Manually entered by an agent: they keep it themselves.

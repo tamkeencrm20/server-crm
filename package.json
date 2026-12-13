@@ -17,7 +17,8 @@
     "seed:team": "node seed/team.js",
     "test:meta": "node tests/meta-intake.mjs",
     "test:update": "node tests/update-2026-11.mjs",
-    "test:push": "node tests/push-state.mjs"
+    "test:push": "node tests/push-state.mjs",
+    "test:stages": "node tests/stages-2026-12.mjs"
   },
   "engines": {
     "node": ">=20"

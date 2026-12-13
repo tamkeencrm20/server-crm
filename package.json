@@ -18,7 +18,8 @@
     "test:meta": "node tests/meta-intake.mjs",
     "test:update": "node tests/update-2026-11.mjs",
     "test:push": "node tests/push-state.mjs",
-    "test:stages": "node tests/stages-2026-12.mjs"
+    "test:stages": "node tests/stages-2026-12.mjs",
+    "backfill:imported": "node scripts/backfill-imported.js"
   },
   "engines": {
     "node": ">=20"

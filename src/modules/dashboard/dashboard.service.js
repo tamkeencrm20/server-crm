@@ -34,7 +34,36 @@ export function resolveRange({ from, to } = {}) {
   return { start, end, days: dayjs(end).diff(dayjs(start), 'day') + 1 };
 }
 
-const rangeMatch = (scope, start, end) => ({ ...scope, isDuplicate: false, createdAt: { $gte: start, $lte: end } });
+/**
+ * The live pipeline only.
+ *
+ * Imported lists are excluded from every headline figure. Mixing them in
+ * made the dashboard describe something nobody runs: a response rate that
+ * collapsed the day a spreadsheet landed, because five thousand rows nobody
+ * intended to ring that hour counted as leads gone unanswered. The sales
+ * team is measured on the enquiries the centre is paying to generate, and
+ * the imported pile is reported beside them rather than inside them.
+ */
+const livePipeline = (scope) => ({
+  ...scope,
+  isDuplicate: false,
+  isCold: { $ne: true },
+  /*
+    Test deliveries are not business.
+
+    Meta and TikTok both send them while an integration is being set up, and
+    they were counted in every headline here while the lead list hid them —
+    so the dashboard read 53 new leads and the page it opened showed 45,
+    with nothing to explain the eight. They inflated the volume and dragged
+    the response rate down, because nobody rings a test.
+  */
+  isTest: { $ne: true },
+});
+
+const rangeMatch = (scope, start, end) => ({
+  ...livePipeline(scope),
+  createdAt: { $gte: start, $lte: end },
+});
 
 /**
  * "Somebody called this person" and its opposite.
@@ -95,42 +124,53 @@ export async function getOverview(scope, range) {
   const { start, end } = range;
   const match = rangeMatch(scope, start, end);
 
-  const [totals, responseStats, revenue, todayCount, unassigned, overdue] = await Promise.all([
-    Lead.aggregate([{ $match: match }, { $group: { _id: '$status', n: { $sum: 1 } } }]),
+  const [totals, responseStats, revenue, todayCount, unassigned, overdue, imported, promoted] =
+    await Promise.all([
+      Lead.aggregate([{ $match: match }, { $group: { _id: '$status', n: { $sum: 1 } } }]),
 
-    // Response time is only meaningful for leads someone actually called.
-    Lead.aggregate([
-      { $match: { ...match, firstContactedAt: { $ne: null } } },
-      {
-        $project: {
-          minutes: { $divide: [{ $subtract: ['$firstContactedAt', '$createdAt'] }, 60000] },
+      // Response time is only meaningful for leads someone actually called.
+      Lead.aggregate([
+        { $match: { ...match, firstContactedAt: { $ne: null } } },
+        {
+          $project: {
+            minutes: { $divide: [{ $subtract: ['$firstContactedAt', '$createdAt'] }, 60000] },
+          },
         },
-      },
-      {
-        $group: {
-          _id: null,
-          avgMinutes: { $avg: '$minutes' },
-          contacted: { $sum: 1 },
-          withinOneHour: { $sum: { $cond: [{ $lte: ['$minutes', 60] }, 1, 0] } },
+        {
+          $group: {
+            _id: null,
+            avgMinutes: { $avg: '$minutes' },
+            contacted: { $sum: 1 },
+            withinOneHour: { $sum: { $cond: [{ $lte: ['$minutes', 60] }, 1, 0] } },
+          },
         },
-      },
-    ]),
+      ]),
 
-    Lead.aggregate([
-      { $match: { ...scope, isDuplicate: false, status: { $in: WON_STATUSES }, enrolledAt: { $gte: start, $lte: end } } },
-      { $group: { _id: null, total: { $sum: { $ifNull: ['$dealValue', 0] } }, enrolments: { $sum: 1 } } },
-    ]),
+      Lead.aggregate([
+        { $match: { ...livePipeline(scope), status: { $in: WON_STATUSES }, enrolledAt: { $gte: start, $lte: end } } },
+        { $group: { _id: null, total: { $sum: { $ifNull: ['$dealValue', 0] } }, enrolments: { $sum: 1 } } },
+      ]),
 
-    // "Today" is a day in Dubai, not wherever the process happens to run.
-    Lead.countDocuments({ ...scope, isDuplicate: false, createdAt: { $gte: startOfToday() } }),
-    Lead.countDocuments({ ...scope, isDuplicate: false, assignedTo: null }),
-    Lead.countDocuments({
-      ...scope,
-      isDuplicate: false,
-      status: { $nin: TERMINAL_STATUSES },
-      nextFollowUpAt: { $ne: null, $lte: new Date() },
-    }),
-  ]);
+      // "Today" is a day in Dubai, not wherever the process happens to run.
+      Lead.countDocuments({ ...livePipeline(scope), createdAt: { $gte: startOfToday() } }),
+      Lead.countDocuments({ ...livePipeline(scope), assignedTo: null }),
+      Lead.countDocuments({
+        ...livePipeline(scope),
+        status: { $nin: TERMINAL_STATUSES },
+        nextFollowUpAt: { $ne: null, $lte: new Date() },
+      }),
+
+      // Reported beside the pipeline, never inside it: how big the imported
+      // pile is, and how much of it has turned into real interest. Without
+      // the second number there is no way to tell whether working those lists
+      // is paying for the time it takes.
+      Lead.countDocuments({ ...scope, isDuplicate: false, isCold: true }),
+      Lead.countDocuments({
+        ...scope,
+        isDuplicate: false,
+        promotedFromColdAt: { $ne: null, $gte: start, $lte: end },
+      }),
+    ]);
 
   const byStatus = Object.fromEntries(LEAD_STATUS_VALUES.map((s) => [s, 0]));
   let total = 0;
@@ -148,6 +188,15 @@ export async function getOverview(scope, range) {
     byStatus,
     unassigned,
     overdueFollowUps: overdue,
+
+    /*
+      Beside the pipeline, not inside it. `imported` is how many uploaded
+      records are still waiting; `promoted` is how many of them showed
+      interest inside the chosen range and joined the live list. The second
+      is the one that answers whether working those lists is worth the time.
+    */
+    imported,
+    promotedFromImported: promoted,
 
     contacted: r.contacted,
     // Share of leads that received a first contact at all.

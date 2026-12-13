@@ -206,9 +206,18 @@ router.get(
   asyncHandler(async (req, res) => {
     // Counted over the same pile the list below it is showing. A fresh
     // header reading 5,000 above a list of 30 is not a summary of anything.
-    const match = { ...leadScopeFilter(req.user), isDuplicate: false };
+    const match = { ...leadScopeFilter(req.user), isDuplicate: false, isTest: { $ne: true } };
     if (req.query.cold === 'true') match.isCold = true;
     else if (req.query.cold !== 'any') match.isCold = { $ne: true };
+
+    // The strip counts whatever the list below it is showing, range
+    // included. A tab reading "new 90" above a list of 45 is not a summary,
+    // it is a contradiction — and the one people believe is the big number.
+    if (req.query.from || req.query.to) {
+      match.createdAt = {};
+      if (req.query.from) match.createdAt.$gte = boundary(req.query.from, 'start');
+      if (req.query.to) match.createdAt.$lte = boundary(req.query.to, 'end');
+    }
 
     const rows = await Lead.aggregate([{ $match: match }, { $group: { _id: '$status', n: { $sum: 1 } } }]);
 

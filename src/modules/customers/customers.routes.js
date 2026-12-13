@@ -140,7 +140,8 @@ router.get(
         firstSeenAt: r.firstSeenAt,
         lastActivityAt: r.lastActivityAt,
       })),
-      meta: { page: p.page, limit: p.limit, total, pages: Math.ceil(total / p.limit) },
+      // `pagination`, as every other list in this API calls it.
+      pagination: { page: p.page, limit: p.limit, total, pages: Math.ceil(total / p.limit) },
     });
   }),
 );

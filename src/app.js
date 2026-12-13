@@ -19,6 +19,7 @@ import { pushStatus } from './services/push.service.js';
 import dashboardRoutes from './modules/dashboard/dashboard.routes.js';
 import metaRoutes from './modules/meta/meta.routes.js';
 import { tiktokRouter, snapchatRouter } from './modules/platforms/index.js';
+import customerRoutes from './modules/customers/customers.routes.js';
 
 /** Paths whose raw request body must be kept for HMAC verification. */
 const WEBHOOK_PATHS = ['/api/meta/webhook', '/api/tiktok/webhook', '/api/snapchat/webhook'];
@@ -119,6 +120,7 @@ export function createApp() {
   app.use('/api/leads', leadRoutes);
   app.use('/api/notifications', notificationRoutes);
   app.use('/api/devices', deviceRoutes);
+  app.use('/api/customers', customerRoutes);
   app.use('/api/dashboard', dashboardRoutes);
   app.use('/api/meta', metaRoutes);
   app.use('/api/tiktok', tiktokRouter);

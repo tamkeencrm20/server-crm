@@ -108,7 +108,11 @@ export async function mapLeadToDraft(lead = {}, envelope = {}) {
     courseRaw: identity.courseRaw,
     branchRaw: identity.branchRaw,
     countryRaw: identity.countryRaw,
-    branch: identity.branch,
+    // Not identity.branch. As on Meta and TikTok, the form decides which
+    // branch a lead belongs to and the customer's own answer does not — a
+    // person living in one emirate who answers an ad from another is still
+    // that campaign's lead. Their answer stays on branchRaw for the agent.
+    branch: undefined,
     // As in meta.service.js: a delivery whose answers are placeholders is a
     // test, and a test must not be handed to an agent to call.
     isTest: identity.isTest,

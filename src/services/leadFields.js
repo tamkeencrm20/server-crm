@@ -9,6 +9,7 @@
  * another asking `course` both land in the same field with no configuration.
  */
 import Branch from '../models/Branch.js';
+import logger from '../utils/logger.js';
 import { toWesternDigits } from '../utils/phone.js';
 
 /**
@@ -256,16 +257,32 @@ export async function resolveBranch(rawBranch) {
   if (!needle) return null;
 
   const branches = await Branch.find({ isActive: true }).select('code name city').lean();
-  return (
-    branches.find((b) =>
-      [b.code, b.name?.ar, b.name?.en, b.city?.ar, b.city?.en]
-        .filter(Boolean)
-        .some((label) => {
-          const l = String(label).toLowerCase();
-          return needle.includes(l) || l.includes(needle);
-        }),
-    ) ?? null
+  const matches = branches.filter((b) =>
+    [b.code, b.name?.ar, b.name?.en, b.city?.ar, b.city?.en]
+      .filter(Boolean)
+      .some((label) => {
+        const l = String(label).toLowerCase();
+        return needle.includes(l) || l.includes(needle);
+      }),
   );
+
+  if (matches.length === 1) return matches[0];
+
+  // More than one branch in the same piece of text, and no way to tell which
+  // was meant. This used to take whichever Mongo returned first, which is an
+  // arbitrary order — so a form named "دورة دبي للتصميم — فرع عجمان" went to
+  // one branch or the other by chance, and nothing on the record said so.
+  //
+  // Nothing is worse here than something wrong: an unassigned lead is picked
+  // up by a leader in minutes, while a lead sitting in the wrong branch's
+  // list is called by the wrong team and never comes back.
+  if (matches.length > 1) {
+    logger.warn(
+      `"${rawBranch}" matches ${matches.length} branches ` +
+        `(${matches.map((b) => b.code).join(', ')}) — leaving it unassigned rather than guessing`,
+    );
+  }
+  return null;
 }
 
 /**

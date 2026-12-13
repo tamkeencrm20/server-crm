@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import Lead from '../../models/Lead.js';
+import Branch from '../../models/Branch.js';
 import Activity from '../../models/Activity.js';
 import Assignment from '../../models/Assignment.js';
 import {
@@ -383,6 +384,7 @@ const updateSchema = z.object({
   phone: z.string().trim().min(6).optional(),
   email: z.string().email().optional().or(z.literal('')),
   courseRaw: z.string().trim().max(160).optional(),
+  countryRaw: z.string().trim().max(80).optional().or(z.literal('')),
   branch: objectId.optional(),
   tags: z.array(z.string().trim()).optional(),
   dealValue: z.coerce.number().min(0).optional(),
@@ -400,9 +402,59 @@ router.patch(
       throw forbidden('Only an admin can move a lead to another branch');
     }
 
+    // What actually changed, before the assignment overwrites it. A customer
+    // record edited by hand needs a trail: "who changed this number, and to
+    // what" is the first question asked when a call goes to a stranger.
+    //
+    // Written the way a person reads it, not the way the schema spells it.
+    // "courseRaw" and an ObjectId in a sales timeline are a note nobody can
+    // use, which is the same as no note at all.
+    const LABELS = {
+      fullName: 'name',
+      phone: 'phone',
+      email: 'email',
+      courseRaw: 'course',
+      countryRaw: 'country',
+      branch: 'branch',
+      tags: 'tags',
+      dealValue: 'deal value',
+      nextFollowUpAt: 'follow-up',
+    };
+    const branchNames = new Map();
+    if (req.body.branch !== undefined) {
+      const ids = [lead.branch, req.body.branch].filter(Boolean).map(String);
+      const docs = await Branch.find({ _id: { $in: ids } }).select('name').lean();
+      docs.forEach((b) => branchNames.set(String(b._id), b.name?.ar || b.name?.en || String(b._id)));
+    }
+    const readable = (field, value) => {
+      if (value === undefined || value === null || value === '') return '';
+      if (field === 'branch') return branchNames.get(String(value)) ?? String(value);
+      if (Array.isArray(value)) return value.join(', ');
+      if (value instanceof Date) return value.toISOString().slice(0, 10);
+      return String(value);
+    };
+
+    const changes = [];
+    for (const [field, value] of Object.entries(req.body)) {
+      const was = readable(field, lead.get(field));
+      const now = readable(field, value);
+      if (was !== now) changes.push(`${LABELS[field] ?? field}: ${was || '—'} → ${now || '—'}`);
+    }
+
     Object.assign(lead, req.body);
+
+    // A lead flagged for a missing or unusable number was parked out of the
+    // way precisely so somebody could come and fix it. Fixing it is what this
+    // route is for, so clear the flag rather than leaving the record stuck in
+    // a queue it no longer belongs in.
+    if (lead.dataIssue && lead.phone) lead.dataIssue = undefined;
+
     lead.lastActivityAt = new Date();
     await lead.save();
+
+    if (changes.length > 0) {
+      await logContact(lead, req.user, { type: ACTIVITY_TYPE.SYSTEM, note: changes.join(' · ') });
+    }
 
     res.json({ success: true, data: lead });
   }),

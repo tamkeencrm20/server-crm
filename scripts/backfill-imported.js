@@ -33,6 +33,24 @@ const onlyNew = process.argv.includes('--only-new');
 */
 const LIVE = [LEAD_STATUS.INTERESTED, LEAD_STATUS.ENROLLED];
 
+/*
+  Nobody has rung them — and the status alone does not say that.
+
+  An agent who calls someone and logs the call does not always move the
+  status off "new": logging a contact bumps the attempt count and stamps
+  firstContactedAt, and leaves the status where it was. Filing those away
+  would take conversations an agent has already started and hide them,
+  which is the opposite of what the split is for.
+
+  So "untouched" means all three: still new, never attempted, never
+  contacted.
+*/
+const UNTOUCHED = {
+  status: LEAD_STATUS.NEW,
+  contactAttempts: { $in: [0, null] },
+  firstContactedAt: { $in: [null, undefined] },
+};
+
 async function main() {
   await mongoose.connect(env.MONGO_URI);
 
@@ -41,7 +59,7 @@ async function main() {
     // Only records that predate the field. One already marked either way has
     // been decided, by this script or by a person, and is left alone.
     isCold: { $exists: false },
-    ...(onlyNew ? { status: LEAD_STATUS.NEW } : { status: { $nin: LIVE } }),
+    ...(onlyNew ? UNTOUCHED : { status: { $nin: LIVE } }),
   };
 
   const [total, matched, breakdown] = await Promise.all([
@@ -60,9 +78,19 @@ async function main() {
   logger.info(`Would move into the imported list: ${matched}`);
   logger.info(
     onlyNew
-      ? 'Rule: never worked (status "new") only.'
+      ? 'Rule: nobody has rung them — still new, no attempt, never contacted. Everything else stays in the live list for sales to carry on with.'
       : `Rule: everything except ${LIVE.join(' and ')}, which stay in the live list.`,
   );
+
+  // Worth seeing before deciding: how many are "new" yet have already been
+  // called. Those stay put under --only-new, and would have moved without it.
+  const calledButStillNew = await Lead.countDocuments({
+    source: LEAD_SOURCE.IMPORT,
+    isCold: { $exists: false },
+    status: LEAD_STATUS.NEW,
+    $or: [{ contactAttempts: { $gt: 0 } }, { firstContactedAt: { $ne: null } }],
+  });
+  logger.info(`Still "new" but already rung, so left alone: ${calledButStillNew}`);
 
   if (!apply) {
     logger.info('Dry run — nothing was written. Pass --apply to make the change.');

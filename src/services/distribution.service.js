@@ -23,6 +23,10 @@ import { escalationWatchers } from './audience.service.js';
 import { isQuietHours, localTimeLabel } from '../utils/businessHours.js';
 import { emitTo, room } from './realtime.js';
 import logger from '../utils/logger.js';
+// Midnight in Dubai, not in the process's own timezone. Railway runs in UTC,
+// so the daily cap used to reset at 04:00 local — four hours into the working
+// day, with the night's leads already counted against it.
+import { startOfToday } from '../utils/day.js';
 
 /**
  * Automatic lead distribution.
@@ -39,12 +43,6 @@ import logger from '../utils/logger.js';
  * with several server processes running.
  */
 
-/** Midnight-to-now window used for the daily cap check. */
-function startOfToday() {
-  const d = new Date();
-  d.setHours(0, 0, 0, 0);
-  return d;
-}
 
 /**
  * Who may receive a lead for this branch right now.

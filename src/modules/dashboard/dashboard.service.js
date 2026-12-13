@@ -1,4 +1,5 @@
 import dayjs from 'dayjs';
+import { startOfDay, endOfDay, startOfToday, APP_TIMEZONE } from '../../utils/day.js';
 import mongoose from 'mongoose';
 import Lead from '../../models/Lead.js';
 import User from '../../models/User.js';
@@ -20,11 +21,17 @@ import {
  * team leader physically cannot aggregate another branch.
  */
 
-/** Normalise a date range, defaulting to the last 30 days. */
+/**
+ * Normalise a date range, defaulting to the last 30 days.
+ *
+ * Both ends are snapped in the centre's timezone, not the server's. Railway
+ * runs in UTC, so snapping locally put the boundary at 04:00 Dubai and a
+ * range chosen as "today" began four hours late.
+ */
 export function resolveRange({ from, to } = {}) {
-  const end = to ? dayjs(to).endOf('day') : dayjs().endOf('day');
-  const start = from ? dayjs(from).startOf('day') : end.subtract(29, 'day').startOf('day');
-  return { start: start.toDate(), end: end.toDate(), days: end.diff(start, 'day') + 1 };
+  const end = to ? endOfDay(to) : endOfDay();
+  const start = from ? startOfDay(from) : startOfDay(dayjs(end).subtract(29, 'day').toDate());
+  return { start, end, days: dayjs(end).diff(dayjs(start), 'day') + 1 };
 }
 
 const rangeMatch = (scope, start, end) => ({ ...scope, isDuplicate: false, createdAt: { $gte: start, $lte: end } });
@@ -114,7 +121,8 @@ export async function getOverview(scope, range) {
       { $group: { _id: null, total: { $sum: { $ifNull: ['$dealValue', 0] } }, enrolments: { $sum: 1 } } },
     ]),
 
-    Lead.countDocuments({ ...scope, isDuplicate: false, createdAt: { $gte: dayjs().startOf('day').toDate() } }),
+    // "Today" is a day in Dubai, not wherever the process happens to run.
+    Lead.countDocuments({ ...scope, isDuplicate: false, createdAt: { $gte: startOfToday() } }),
     Lead.countDocuments({ ...scope, isDuplicate: false, assignedTo: null }),
     Lead.countDocuments({
       ...scope,
@@ -164,7 +172,10 @@ export async function getDailyTrend(scope, range) {
     { $match: rangeMatch(scope, range.start, range.end) },
     {
       $group: {
-        _id: { $dateToString: { format: '%Y-%m-%d', date: '$createdAt' } },
+        // Bucketed in the centre's timezone, like every other chart here.
+        // Without it this one alone split the day at 04:00 Dubai, so the
+        // same leads landed on different bars in different charts.
+        _id: { $dateToString: { format: '%Y-%m-%d', date: '$createdAt', timezone: DEFAULT_TIMEZONE } },
         leads: { $sum: 1 },
         enrolled: { $sum: { $cond: [{ $eq: ['$status', LEAD_STATUS.ENROLLED] }, 1, 0] } },
       },
@@ -173,9 +184,15 @@ export async function getDailyTrend(scope, range) {
   ]);
 
   // Fill the gaps so the chart has one point per day.
+  //
+  // Walked in the centre's timezone, because that is how the buckets above
+  // are keyed. Walking it in the server's own timezone instead produced a
+  // leading day that did not exist: range.start is 20:00 UTC, which formats
+  // as the previous date and shifted every label by one.
   const byDate = new Map(rows.map((r) => [r._id, r]));
   const out = [];
-  for (let d = dayjs(range.start); !d.isAfter(dayjs(range.end), 'day'); d = d.add(1, 'day')) {
+  const last = dayjs(range.end).tz(APP_TIMEZONE);
+  for (let d = dayjs(range.start).tz(APP_TIMEZONE); !d.isAfter(last, 'day'); d = d.add(1, 'day')) {
     const key = d.format('YYYY-MM-DD');
     const hit = byDate.get(key);
     out.push({ date: key, leads: hit?.leads ?? 0, enrolled: hit?.enrolled ?? 0 });

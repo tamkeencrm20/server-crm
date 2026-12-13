@@ -14,8 +14,11 @@ router.use(authenticate);
 const objectId = z.string().regex(/^[0-9a-fA-F]{24}$/, 'Invalid id');
 
 const rangeSchema = z.object({
-  from: z.coerce.date().optional(),
-  to: z.coerce.date().optional(),
+  // Text, not a coerced Date: resolveRange snaps both ends in the centre's
+  // timezone, and coercing "2026-12-13" to UTC midnight here would hand it a
+  // moment that is already on the wrong side of the Dubai boundary.
+  from: z.string().trim().min(1).optional(),
+  to: z.string().trim().min(1).optional(),
   branch: objectId.optional(),
 });
 

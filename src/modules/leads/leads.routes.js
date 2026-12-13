@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { z } from 'zod';
 import Lead from '../../models/Lead.js';
 import Branch from '../../models/Branch.js';
+import { boundary } from '../../utils/day.js';
 import Activity from '../../models/Activity.js';
 import Assignment from '../../models/Assignment.js';
 import {
@@ -71,8 +72,11 @@ const listQuerySchema = z.object({
   courseRaw: z.string().trim().max(160).optional(),
   assignedTo: z.union([objectId, z.literal('unassigned'), z.literal('me')]).optional(),
   search: z.string().trim().max(120).optional(),
-  from: z.coerce.date().optional(),
-  to: z.coerce.date().optional(),
+  // Kept as text, not coerced. z.coerce.date() turns "2026-12-13" into UTC
+  // midnight, which is 04:00 on the 13th in Dubai — so "today" quietly began
+  // four hours late and swept in four hours of yesterday at the other end.
+  from: z.string().trim().min(1).optional(),
+  to: z.string().trim().min(1).optional(),
   followUpDue: z.enum(['true', 'false']).optional(),
   // Leads that arrived incomplete, and leads from a platform's testing tool.
   dataIssue: z.enum([...LEAD_DATA_ISSUE_VALUES, 'any']).optional(),
@@ -147,8 +151,8 @@ function buildLeadFilter(req, p) {
 
   if (p.from || p.to) {
     filter.createdAt = {};
-    if (p.from) filter.createdAt.$gte = p.from;
-    if (p.to) filter.createdAt.$lte = p.to;
+    if (p.from) filter.createdAt.$gte = boundary(p.from, 'start');
+    if (p.to) filter.createdAt.$lte = boundary(p.to, 'end');
   }
 
   if (p.search) {

@@ -7,6 +7,7 @@ import Activity from '../../models/Activity.js';
 import Assignment from '../../models/Assignment.js';
 import {
   authenticate,
+  requireAdmin,
   requireLeader,
   requireBranchInsight,
   requireTeamManager,
@@ -18,6 +19,7 @@ import {
   ACTIVITY_TYPE,
   CALL_OUTCOME_VALUES,
   LEAD_SOURCE,
+  LEAD_STATUS,
   SOURCE_NETWORK,
   LEAD_SOURCE_VALUES,
   LEAD_STATUS_VALUES,
@@ -26,6 +28,7 @@ import {
   TERMINAL_STATUSES,
 } from '../../config/constants.js';
 import { asyncHandler, notFound, forbidden, badRequest } from '../../utils/errors.js';
+import logger from '../../utils/logger.js';
 import { intakeLead, changeLeadStatus, logContact } from '../../services/lead.service.js';
 import { importLeads } from '../../services/import.service.js';
 import { buildLeadExport, EXPORT_COLUMNS, EXPORT_MAX_ROWS } from '../../services/export.service.js';
@@ -266,6 +269,90 @@ router.get(
  * the leads land, which the service decides from the caller's role rather than
  * from anything the browser sends.
  */
+/**
+ * Move spreadsheet uploads that predate the imported list into it.
+ *
+ * `isCold` is newer than the records it describes. A lead written before the
+ * field existed carries no such field, and a query for "not cold" matches a
+ * missing one — so every sheet uploaded before this month stayed in the main
+ * list, mixed in with the leads the centre is paying for right now. That is
+ * the whole thing the split exists to prevent.
+ *
+ * Here rather than only in a script because reaching a deployed database from
+ * a laptop means holding its password, and the person who should decide this
+ * is already signed in as an admin. Counting is the default; writing needs
+ * `apply`, so the numbers can be read before anything moves.
+ */
+router.post(
+  '/maintenance/backfill-imported',
+  requireAdmin,
+  validate(
+    z.object({
+      apply: z.boolean().optional().default(false),
+      /**
+       * Only leads nobody has rung.
+       *
+       * Not the status alone. Logging a call bumps the attempt count and
+       * stamps firstContactedAt while leaving the status where it was, so an
+       * agent who rings someone and writes up the call still has a lead
+       * marked "new" that has plainly been contacted. Filing those away hides
+       * a conversation already under way.
+       */
+      onlyNew: z.boolean().optional().default(true),
+    }),
+  ),
+  asyncHandler(async (req, res) => {
+    const { apply, onlyNew } = req.body;
+
+    const untouched = {
+      status: LEAD_STATUS.NEW,
+      contactAttempts: { $in: [0, null] },
+      firstContactedAt: { $in: [null, undefined] },
+    };
+    // Someone who has shown interest is not cold, whatever list they arrived
+    // on — the same rule the CRM applies from now on, read backwards.
+    const live = [LEAD_STATUS.INTERESTED, LEAD_STATUS.ENROLLED];
+
+    const pending = { source: LEAD_SOURCE.IMPORT, isCold: { $exists: false } };
+    const filter = { ...pending, ...(onlyNew ? untouched : { status: { $nin: live } }) };
+
+    const [total, waiting, matched, rungButNew, breakdown] = await Promise.all([
+      Lead.countDocuments({ source: LEAD_SOURCE.IMPORT }),
+      Lead.countDocuments(pending),
+      Lead.countDocuments(filter),
+      Lead.countDocuments({
+        ...pending,
+        status: LEAD_STATUS.NEW,
+        $or: [{ contactAttempts: { $gt: 0 } }, { firstContactedAt: { $ne: null } }],
+      }),
+      Lead.aggregate([{ $match: pending }, { $group: { _id: '$status', n: { $sum: 1 } } }, { $sort: { n: -1 } }]),
+    ]);
+
+    let moved = 0;
+    if (apply) {
+      const result = await Lead.updateMany(filter, { $set: { isCold: true } });
+      moved = result.modifiedCount;
+      logger.info(`Backfill moved ${moved} imported leads into the imported list (onlyNew=${onlyNew})`);
+    }
+
+    res.json({
+      success: true,
+      data: {
+        applied: apply,
+        onlyNew,
+        imported: total,
+        withoutFlag: waiting,
+        wouldMove: matched,
+        moved,
+        // The number the choice turns on: still "new", already rung, and so
+        // left with sales when onlyNew is set.
+        newButAlreadyRung: rungButNew,
+        byStatus: Object.fromEntries(breakdown.map((r) => [r._id, r.n])),
+      },
+    });
+  }),
+);
+
 const importSchema = z.object({
   rows: z.array(z.record(z.any())).min(1),
   branch: z.string().optional(),

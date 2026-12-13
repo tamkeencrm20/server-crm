@@ -103,6 +103,14 @@ const leadSchema = new mongoose.Schema(
       adsetName: String,
       // Sub-network inside the platform: 'fb' | 'ig' for Meta, unset elsewhere.
       platform: String,
+      /**
+       * Which rule decided this lead's branch.
+       *
+       * Written so a lead in the wrong branch can be traced instead of
+       * argued about: "the form name matched" and "nothing matched, it fell
+       * to the only active branch" look identical on the record otherwise.
+       */
+      branchVia: String,
       createdTime: Date,
       // Everything Meta sent, verbatim, for audit and for fields we do not
       // model yet. Never rendered to the browser unfiltered.

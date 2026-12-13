@@ -764,18 +764,19 @@ export async function mapLeadToDraft(lead = {}, envelope = {}) {
   const formId = lead.page_id ?? lead.form_id ?? envelope.pageId;
   const formName = lead.page_name ?? lead.form_name ?? envelope.pageName;
 
-  // The customer's own answer wins. They know which branch they want better
-  // than the form they happened to tap, and overriding it would quietly move
-  // someone who asked for Dubai to Ajman.
-  let branch = identity.branch;
-  let branchVia = branch ? 'form answer' : undefined;
-  if (!branch) {
-    const matched = await branchForForm(formId, formName);
-    if (matched) {
-      branch = matched.branch._id;
-      branchVia = matched.via;
-    }
-  }
+  // The form decides, not the customer's answer.
+  //
+  // The answer was tried first until a campaign for one branch started
+  // delivering to the other: the form asks which emirate someone is in, a
+  // customer who lives in Dubai taps an Ajman ad and answers Dubai, and the
+  // lead leaves the branch that paid for it. Where a person lives is not
+  // which branch is running the campaign.
+  //
+  // Their answer is still kept on branchRaw, so an agent can see it and move
+  // the lead by hand when they really do want the other branch.
+  const matched = await branchForForm(formId, formName);
+  let branch = matched?.branch?._id;
+  let branchVia = matched?.via;
 
   return {
     fullName: identity.fullName,

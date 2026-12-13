@@ -128,6 +128,21 @@ export function branchCodeForPage(pageId) {
   return env.metaPageBranches[String(pageId)];
 }
 
+/**
+ * The branch code configured for a lead form, if any.
+ *
+ * A Facebook page is not a branch. Tamkeen runs both branches off the same
+ * page, so a page-level map cannot tell an Ajman campaign from a Dubai one —
+ * it is the form that differs, as it does on TikTok.
+ *
+ * @param {string} [formId]
+ * @returns {string|undefined}
+ */
+export function branchCodeForForm(formId) {
+  if (!formId) return undefined;
+  return env.metaFormBranches[String(formId)];
+}
+
 export async function fetchLeadFromGraph(leadgenId, { pageId } = {}) {
   const token = tokenForPage(pageId);
   if (!token) {

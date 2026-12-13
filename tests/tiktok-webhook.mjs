@@ -624,7 +624,9 @@ if (!haveAjman || !haveDubai) {
   });
   check('an unmatched form is left unassigned, not guessed', !nameless.branch, String(nameless.branch));
 
-  // The customer's own answer outranks the form they happened to tap.
+  // The form outranks the customer's answer. Someone living in Dubai who
+  // taps an Ajman ad belongs to Ajman's campaign: where they live is not
+  // which branch is paying to reach them.
   const answered = await mapLeadToDraft({
     lead_id: '7400000000000001237',
     page_id: '7311119999922223333',
@@ -635,8 +637,13 @@ if (!haveAjman || !haveDubai) {
       { field: 'الإمارة', value: 'دبي' },
     ],
   });
-  check('the customer asking for Dubai beats an Ajman form', /دبي|Dubai/i.test(await landedIn(answered)));
-  check('noted as the answer, not the form', answered.meta.branchVia === 'form answer');
+  check(
+    'an Ajman form keeps its lead even when the customer answers Dubai',
+    /عجمان|Ajman/i.test(await landedIn(answered)),
+    await landedIn(answered),
+  );
+  check('decided by the form, and said so', answered.meta.branchVia === 'form name', answered.meta.branchVia);
+  check('and the answer is still kept for the agent to see', answered.branchRaw === 'دبي', answered.branchRaw);
 }
 
 console.log('\nRouting — the subscribe routes exist only where they apply');

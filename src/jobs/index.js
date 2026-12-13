@@ -60,12 +60,20 @@ async function followUpReminders() {
 /**
  * Hourly: a lead that has been sitting on "new" past the SLA is the single
  * biggest cause of lost enrolments, so the owning agent gets nudged.
+ *
+ * Cold records are left out. The SLA is a promise about answering someone
+ * who just asked, and a spreadsheet row from last spring never asked —
+ * every import would otherwise fire one alert per row an hour later, which
+ * is the flood the cold pile exists to prevent. Silencing the arrival
+ * notification alone did not fix it, because this job finds them again by
+ * their status, not by how they arrived.
  */
 async function staleLeadAlerts() {
   const cutoff = dayjs().subtract(env.LEAD_STALE_HOURS, 'hour').toDate();
 
   const stale = await Lead.find({
     status: LEAD_STATUS.NEW,
+    isCold: { $ne: true },
     assignedTo: { $ne: null },
     contactAttempts: 0,
     assignedAt: { $ne: null, $lte: cutoff },

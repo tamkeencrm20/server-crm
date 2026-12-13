@@ -143,6 +143,28 @@ const leadSchema = new mongoose.Schema(
     tags: [{ type: String, trim: true }],
     // Set when this record was recognised as a repeat of an earlier lead.
     duplicateOf: { type: mongoose.Schema.Types.ObjectId, ref: 'Lead' },
+    /**
+     * An old list, not someone who just raised their hand.
+     *
+     * A spreadsheet of five thousand former enquiries and a lead who filled
+     * in a form two minutes ago were the same thing to this system. Each
+     * import buried the day's real leads under rows that were months cold,
+     * and the people who should have been called first were the hardest to
+     * find — so the ads the centre is paying for right now were answered
+     * slowest.
+     *
+     * Kept apart from `source` on purpose. Source says where a record came
+     * from and is a fact that never changes; this says how it should be
+     * worked, and it does change — the moment someone cold turns out to be
+     * interested they belong with the live pipeline, and their source must
+     * stay what it always was.
+     */
+    isCold: { type: Boolean, default: false, index: true },
+
+    // When a cold record became a live one, so the question "is working the
+    // old lists worth it" has an answer rather than an opinion.
+    promotedFromColdAt: { type: Date },
+
     isDuplicate: { type: Boolean, default: false, index: true },
 
     createdBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
@@ -154,6 +176,8 @@ const leadSchema = new mongoose.Schema(
 // branch list, and the follow-up reminder sweep.
 leadSchema.index({ assignedTo: 1, status: 1, lastActivityAt: -1 });
 leadSchema.index({ branch: 1, status: 1, createdAt: -1 });
+// The two lists are now separate queries, and each wants its own index.
+leadSchema.index({ isCold: 1, branch: 1, createdAt: -1 });
 leadSchema.index({ nextFollowUpAt: 1, status: 1 });
 leadSchema.index({ fullName: 'text', email: 'text', courseRaw: 'text' });
 

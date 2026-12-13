@@ -169,6 +169,9 @@ export async function importLeads(
           courseRaw: courseRaw || undefined,
           branch: target.branchId,
           source: LEAD_SOURCE.IMPORT,
+          // A spreadsheet is an old list. It goes to the cold pile, where it
+          // can be worked without burying the leads arriving today.
+          isCold: true,
           // An agent's own upload is stamped with their ownership here rather
           // than run through the distribution engine, so it never enters the
           // rotation and never lands on a colleague.

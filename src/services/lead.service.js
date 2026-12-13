@@ -191,6 +191,21 @@ export async function changeLeadStatus(lead, nextStatus, actor, extra = {}) {
   lead.statusChangedAt = now;
   lead.lastActivityAt = now;
 
+  // Someone cold who says yes is not cold any more.
+  //
+  // The whole point of the cold pile is that it is worked at a different
+  // pace from the leads arriving today. The moment one of those old records
+  // shows interest they are a live opportunity and belong where the team is
+  // actually looking — leaving them behind is how a sale gets lost to the
+  // list it came in on.
+  //
+  // Only `isCold` changes. Their source stays what it has always been, so
+  // the campaign reporting still shows where they originally came from.
+  if (lead.isCold && nextStatus === LEAD_STATUS.INTERESTED) {
+    lead.isCold = false;
+    lead.promotedFromColdAt = now;
+  }
+
   // The first move off "new" is the response the KPI dashboard measures.
   if (current === LEAD_STATUS.NEW && !lead.firstContactedAt) {
     lead.firstContactedAt = now;

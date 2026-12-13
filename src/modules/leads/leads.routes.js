@@ -81,6 +81,7 @@ const listQuerySchema = z.object({
   // Leads that arrived incomplete, and leads from a platform's testing tool.
   dataIssue: z.enum([...LEAD_DATA_ISSUE_VALUES, 'any']).optional(),
   isTest: z.enum(['true', 'false']).optional(),
+  cold: z.enum(['true', 'false', 'any']).optional(),
   open: z.enum(['true', 'false']).optional(),
   sort: z.enum(['newest', 'oldest', 'activity', 'followup']).default('newest'),
   page: z.coerce.number().int().min(1).default(1),
@@ -141,6 +142,13 @@ function buildLeadFilter(req, p) {
   // asked for by name — the media buyer checking their own test delivery.
   filter.isTest = p.isTest === 'true' ? true : { $ne: true };
 
+  // Fresh by default, cold only when asked for. Defaulting the other way
+  // would mean every existing screen silently filled up with old lists the
+  // first time anyone imported one.
+  if (p.cold === 'true') filter.isCold = true;
+  else if (p.cold === 'any') delete filter.isCold;
+  else filter.isCold = { $ne: true };
+
   if (p.open === 'true') filter.status = { $nin: TERMINAL_STATUSES };
   if (p.open === 'false') filter.status = { $in: TERMINAL_STATUSES };
 
@@ -196,7 +204,12 @@ router.get(
 router.get(
   '/stats/pipeline',
   asyncHandler(async (req, res) => {
+    // Counted over the same pile the list below it is showing. A fresh
+    // header reading 5,000 above a list of 30 is not a summary of anything.
     const match = { ...leadScopeFilter(req.user), isDuplicate: false };
+    if (req.query.cold === 'true') match.isCold = true;
+    else if (req.query.cold !== 'any') match.isCold = { $ne: true };
+
     const rows = await Lead.aggregate([{ $match: match }, { $group: { _id: '$status', n: { $sum: 1 } } }]);
 
     const counts = Object.fromEntries(LEAD_STATUS_VALUES.map((s) => [s, 0]));
@@ -212,7 +225,15 @@ router.get(
 router.get(
   '/my/queue',
   asyncHandler(async (req, res) => {
-    const base = { assignedTo: req.user._id, isDuplicate: false, status: { $nin: TERMINAL_STATUSES } };
+    // The queue is "what should I do next", and the answer is never a
+    // spreadsheet row from last spring while today's enquiries are waiting.
+    // Cold records are worked from their own page, deliberately.
+    const base = {
+      assignedTo: req.user._id,
+      isDuplicate: false,
+      isCold: { $ne: true },
+      status: { $nin: TERMINAL_STATUSES },
+    };
 
     const [dueFollowUps, untouched] = await Promise.all([
       Lead.find({ ...base, nextFollowUpAt: { $ne: null, $lte: new Date() } })

@@ -64,7 +64,6 @@ const BRANCHES = [
  */
 const TITLES = Object.freeze({
   [ROLES.ADMIN]: 'Mr.',
-  [ROLES.TEAM_LEADER]: 'Team Leader',
   [ROLES.MEDIA_BUYER]: 'Media Buyer',
   [ROLES.AGENT]: 'Sales Agent',
 });
@@ -85,9 +84,6 @@ const TEAM = [
   { local: 'mr.ali', name: 'علي', role: ROLES.ADMIN, branch: null },
   { local: 'mr.mahmoud', name: 'محمود', role: ROLES.ADMIN, branch: null },
   { local: 'mr.ahmed', name: 'أحمد', role: ROLES.ADMIN, branch: null },
-
-  { local: 'islam.teamleader', name: 'إسلام', role: ROLES.TEAM_LEADER, branch: 'dubai' },
-  { local: 'waad.teamleader', name: 'وعد', role: ROLES.TEAM_LEADER, branch: 'ajman' },
 
   { local: 'mariam.media', name: 'مريم', role: ROLES.MEDIA_BUYER, branch: 'ajman' },
   { local: 'ahmed.media', name: 'أحمد', role: ROLES.MEDIA_BUYER, branch: 'dubai' },

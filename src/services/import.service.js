@@ -10,7 +10,6 @@
  * the whole point of the feature:
  *
  *   admin        -> spread across the chosen branch's team by the normal engine
- *   team_leader  -> spread across their own branch's team
  *   media_buyer  -> into their own branch, then spread the same way
  *   agent        -> kept for themselves, never handed to anyone else
  */

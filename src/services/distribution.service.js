@@ -581,8 +581,8 @@ async function parkLead(lead) {
     }),
   ]);
 
-  const leaders = await escalationWatchers(lead);
-  notifyLeadUnhandled(leaders, lead, MAX_REASSIGNMENTS);
+  const watchers = await escalationWatchers();
+  notifyLeadUnhandled(watchers, lead, MAX_REASSIGNMENTS);
 
   emitTo([room.branch(String(branchId)), room.admins()], 'lead:unassigned', {
     leadId: String(lead._id),

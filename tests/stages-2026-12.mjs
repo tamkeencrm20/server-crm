@@ -9,7 +9,7 @@
  *
  * 1 editing a lead's details, whatever it arrived as
  * 2 a day reckoned in Dubai, everywhere
- * 3 the customer file, grouped by number, and its payments
+ * 3 the customer file, grouped by number
  * 4 imported lists kept out of the fresh pipeline
  * 5 every dashboard figure opening the records it counted
  * 6 the form deciding the branch, not the customer
@@ -129,7 +129,7 @@ const run = async () => {
   }
 
   // ---------------------------------------------------------------- 3
-  section('3 — one file per person, with what they paid');
+  section('3 — one file per person, and every diploma they took');
   {
     const phone = phoneFor(3);
     const first = await makeLead({ phone, label: 'repeat', courseRaw: 'دبلومة الموارد البشرية', branch: ajman._id });
@@ -155,23 +155,15 @@ const run = async () => {
     const branchNames = (c?.registrations ?? []).map((r) => r.branch?.code).sort();
     check('and they keep their own branches', new Set(branchNames).size === 2, branchNames.join(','));
 
-    const pay = async (lead, amount, method = 'cash') =>
-      call(A, 'POST', '/customers/payments', { lead: String(lead._id), amount, method });
+    // Two diplomas, counted once each.
+    check('the two diplomas are counted', c?.totals?.diplomas === 2, String(c?.totals?.diplomas));
+    check('and so are the registrations', c?.totals?.registrations === 2, String(c?.totals?.registrations));
 
-    check('a payment is recorded', (await pay(first, 7500, 'bank_transfer')).ok);
-    await pay(second, 4000);
-    check('a refund is recorded as a negative', (await pay(second, -500)).ok);
-
-    const totals = (await call(A, 'GET', `/customers/${phone}`)).body.data.totals;
-    check('payments add up across both branches', totals.paid === 11000, String(totals.paid));
-    check('and the outstanding is the price less what came in', totals.outstanding === totals.value - 11000, `${totals.outstanding} vs ${totals.value - 11000}`);
-
-    const asBuyer = await call(buyer.accessToken, 'POST', '/customers/payments', { lead: String(first._id), amount: 100 });
-    check('a media buyer cannot take money', asBuyer.status === 403, `status ${asBuyer.status}`);
-
-    const payments = (await call(A, 'GET', `/customers/${phone}`)).body.data.payments;
-    const asAgent = await call(agent.accessToken, 'DELETE', `/customers/payments/${payments[0]._id}`);
-    check('and only an admin can delete one', asAgent.status === 403, `status ${asAgent.status}`);
+    // The money came off this page. Nothing should answer on those paths.
+    const pay = await call(A, 'POST', '/customers/payments', { lead: String(first._id), amount: 100 });
+    check('there is no longer anywhere to record a payment', pay.status === 404, `status ${pay.status}`);
+    check('and the file carries no payments', c?.payments === undefined, JSON.stringify(c?.payments));
+    check('nor any money in its totals', c?.totals?.paid === undefined && c?.totals?.outstanding === undefined, JSON.stringify(c?.totals));
 
     const list = await call(A, 'GET', `/customers?search=${phone}`);
     check('the list groups them into one row', list.body?.data?.length === 1, String(list.body?.data?.length));
@@ -281,13 +273,11 @@ const run = async () => {
   const mongoose = (await import('mongoose')).default;
   await mongoose.connect(process.env.MONGO_URI ?? 'mongodb://127.0.0.1:27017/tamkeen_crm');
   const Lead = (await import('../src/models/Lead.js')).default;
-  const Payment = (await import('../src/models/Payment.js')).default;
   const Activity = (await import('../src/models/Activity.js')).default;
   const Notification = (await import('../src/models/Notification.js')).default;
 
   const mine = await Lead.find({ fullName: new RegExp(TAG) }).select('_id').lean();
   const ids = mine.map((l) => l._id);
-  await Payment.deleteMany({ lead: { $in: ids } });
   await Activity.deleteMany({ lead: { $in: ids } });
   await Notification.deleteMany({ lead: { $in: ids } });
   const gone = await Lead.deleteMany({ fullName: new RegExp(TAG) });

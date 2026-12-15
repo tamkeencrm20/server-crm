@@ -1,6 +1,10 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import User from '../../models/User.js';
+import Lead from '../../models/Lead.js';
+import Device from '../../models/Device.js';
+import Notification from '../../models/Notification.js';
+import RefreshToken from '../../models/RefreshToken.js';
 import {
   authenticate,
   requireAdmin,
@@ -11,6 +15,7 @@ import { validate, q } from '../../middleware/validate.js';
 import { userScopeFilter } from '../../middleware/scope.js';
 import { ROLES, ROLE_VALUES, BRANCH_BOUND_ROLES } from '../../config/constants.js';
 import { asyncHandler, notFound, forbidden, badRequest } from '../../utils/errors.js';
+import logger from '../../utils/logger.js';
 import { revokeAllSessions } from '../auth/auth.service.js';
 import { recalculateAgentLoads } from '../../services/distribution.service.js';
 
@@ -51,9 +56,8 @@ const updateSchema = createSchema
 /** Roles each non-admin may create and manage, inside their own branch. */
 const MANAGEABLE_ROLES = Object.freeze({
   // The administration asked for this explicitly: the media buyer staffs the
-  // sales side of the branch, team leaders included.
-  [ROLES.MEDIA_BUYER]: [ROLES.AGENT, ROLES.TEAM_LEADER],
-  [ROLES.TEAM_LEADER]: [ROLES.AGENT],
+  // sales side of the branch.
+  [ROLES.MEDIA_BUYER]: [ROLES.AGENT],
 });
 
 /**
@@ -266,6 +270,94 @@ router.post(
   asyncHandler(async (_req, res) => {
     const result = await recalculateAgentLoads();
     res.json({ success: true, data: result });
+  }),
+);
+
+// ---------------------------------------------------------------------------
+// One-off: the accounts left behind when the team leader rank was removed
+// ---------------------------------------------------------------------------
+
+/**
+ * The centre no longer has a rank between a branch and the administration,
+ * so `team_leader` is gone from the role list. Accounts already carrying it
+ * are not: they were written when the role existed and nothing goes back for
+ * them on its own, which would leave people holding a role the CRM no longer
+ * understands.
+ *
+ * Here rather than in a script because reaching a deployed database from a
+ * laptop means holding its password, and an admin is already signed in.
+ *
+ * Deliberately named by the literal string and not by a constant: the
+ * constant is what was just deleted, and writing it back to satisfy this
+ * would put the role within reach again.
+ */
+const RETIRED_ROLE = 'team_leader';
+
+/** Whatever still points at a user and would be left pointing at nothing. */
+async function belongingsOf(id) {
+  const [leads, devices] = await Promise.all([
+    Lead.countDocuments({ assignedTo: id }),
+    Device.countDocuments({ user: id }),
+  ]);
+  return { leads, devices };
+}
+
+router.get(
+  '/maintenance/retired-leaders',
+  requireAdmin,
+  asyncHandler(async (_req, res) => {
+    const found = await User.find({ role: RETIRED_ROLE })
+      .select('name email branch')
+      .populate('branch', 'name code')
+      .lean();
+
+    const rows = await Promise.all(
+      found.map(async (u) => ({ ...u, ...(await belongingsOf(u._id)) })),
+    );
+
+    res.json({
+      success: true,
+      data: {
+        count: rows.length,
+        // An account still holding leads is not safe to delete: the leads
+        // would point at nobody, which takes them off every list at once and
+        // leaves no one able to find them again.
+        blocked: rows.filter((r) => r.leads > 0).length,
+        users: rows,
+      },
+    });
+  }),
+);
+
+router.post(
+  '/maintenance/retired-leaders/remove',
+  requireAdmin,
+  asyncHandler(async (_req, res) => {
+    const found = await User.find({ role: RETIRED_ROLE }).select('name email').lean();
+
+    const removable = [];
+    const kept = [];
+    for (const u of found) {
+      // eslint-disable-next-line no-await-in-loop
+      const held = await belongingsOf(u._id);
+      if (held.leads > 0) kept.push({ name: u.name, email: u.email, leads: held.leads });
+      else removable.push(u._id);
+    }
+
+    if (removable.length) {
+      await Promise.all([
+        User.deleteMany({ _id: { $in: removable } }),
+        // Their sessions and push registrations go with them; anything
+        // historical (who logged a call, who reassigned a lead) is left
+        // alone, because deleting it would rewrite what happened.
+        RefreshToken.deleteMany({ user: { $in: removable } }),
+        Device.deleteMany({ user: { $in: removable } }),
+        Notification.deleteMany({ user: { $in: removable } }),
+      ]);
+      logger.info(`Removed ${removable.length} account(s) left on the retired team leader role`);
+    }
+
+    res.json({ success: true, data: { removed: removable.length, kept } });
   }),
 );
 

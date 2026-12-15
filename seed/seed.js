@@ -58,9 +58,6 @@ const COURSES = [
 const TEAM = [
   { name: 'Admin Tamkeen', email: 'admin@tamkeentraining.com', role: ROLES.ADMIN, branch: null },
 
-  { name: 'Khalid Al Marzooqi', email: 'khalid.leader@tamkeentraining.com', role: ROLES.TEAM_LEADER, branch: 'ajman' },
-  { name: 'Sara Al Hosani', email: 'sara.leader@tamkeentraining.com', role: ROLES.TEAM_LEADER, branch: 'dubai' },
-
   // One media buyer per branch: they run that branch's Meta, TikTok and
   // Snapchat campaigns and read its whole pipeline to judge traffic quality.
   { name: 'Hassan Al Suwaidi', email: 'hassan.media@tamkeentraining.com', role: ROLES.MEDIA_BUYER, branch: 'ajman' },

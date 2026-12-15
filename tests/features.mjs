@@ -67,7 +67,6 @@ const run = async () => {
   const stamp = Date.now().toString().slice(-7);
 
   const admin = await login('admin@tamkeentraining.com');
-  const leader = await login('khalid.leader@tamkeentraining.com');
   const buyer = await login('hassan.media@tamkeentraining.com');
   const buyerDubai = await login('mariam.media@tamkeentraining.com');
   const agent = await login('ahmed.agent@tamkeentraining.com');
@@ -161,8 +160,7 @@ const run = async () => {
   check('cannot reassign a lead', tryAssign.status === 403, `status ${tryAssign.status}`);
 
   // Staffing the sales team was handed to the media buyer by the centre, so
-  // this is now allowed — for agents and team leaders in their own branch, and
-  // nothing else.
+  // this is now allowed — for agents in their own branch, and nothing else.
   const createAgent = await call(buyer.accessToken, 'POST', '/users', {
     name: 'Buyer hire', email: `hire${stamp}@tamkeentraining.com`, password: 'Password123', role: 'agent', branch: ajman._id,
   });
@@ -179,10 +177,12 @@ const run = async () => {
   const tryDistribute = await call(buyer.accessToken, 'POST', '/leads/distribute/unassigned');
   check('cannot trigger distribution', tryDistribute.status === 403, `status ${tryDistribute.status}`);
 
-  // A team leader must not be able to manage the media buyer either.
+  // A media buyer staffs the sales team, not the marketing side: another
+  // buyer is not theirs to switch off.
   const buyerId = buyer.user.id ?? buyer.user._id;
-  const leaderTouchesBuyer = await call(leader.accessToken, 'PATCH', `/users/${buyerId}`, { isActive: false });
-  check('a team leader cannot disable the media buyer', leaderTouchesBuyer.status === 403, `status ${leaderTouchesBuyer.status}`);
+  const buyerDubaiId = buyerDubai.user.id ?? buyerDubai.user._id;
+  const buyerTouchesBuyer = await call(buyer.accessToken, 'PATCH', `/users/${buyerDubaiId}`, { isActive: false });
+  check('a media buyer cannot disable another media buyer', buyerTouchesBuyer.status === 403, `status ${buyerTouchesBuyer.status}`);
 
   // =========================================================================
   section('Media buyer — platform control');
@@ -195,9 +195,6 @@ const run = async () => {
 
   const agentPlatform = await call(agent.accessToken, 'GET', '/tiktok/status');
   check('an agent cannot read platform status', agentPlatform.status === 403, `status ${agentPlatform.status}`);
-
-  const leaderPlatform = await call(leader.accessToken, 'GET', '/tiktok/status');
-  check('a team leader cannot read platform status', leaderPlatform.status === 403, `status ${leaderPlatform.status}`);
 
   // =========================================================================
   section('TikTok and Snapchat intake');
@@ -310,12 +307,6 @@ const run = async () => {
   const agentOtherBranch = await call(agent.accessToken, 'POST', '/leads/import', { rows: sheet('ab', 1), branch: dubai._id });
   check('agent import ignores a foreign branch request', agentOtherBranch.status === 201, `status ${agentOtherBranch.status}`);
 
-  // Leader import stays inside the leader's branch.
-  const leaderImport = await call(leader.accessToken, 'POST', '/leads/import', { rows: sheet('ldr', 4) });
-  check('team leader import succeeds', leaderImport.status === 201, `status ${leaderImport.status}`);
-  const leaderCrossBranch = await call(leader.accessToken, 'POST', '/leads/import', { rows: sheet('lx', 1), branch: dubai._id });
-  check('team leader cannot import into another branch', leaderCrossBranch.status === 403, `status ${leaderCrossBranch.status}`);
-
   // Media buyer import lands in their branch.
   const buyerImport = await call(buyer.accessToken, 'POST', '/leads/import', { rows: sheet('mb', 3) });
   check('media buyer import succeeds', buyerImport.status === 201, `status ${buyerImport.status}`);
@@ -356,25 +347,15 @@ const run = async () => {
   check('an oversized sheet is refused', huge.status === 400, `status ${huge.status}`);
 
   // =========================================================================
-  section('Media buyer is invisible to a team leader');
+  section('The user directory');
   // =========================================================================
-
-  const leaderTeam = await call(leader.accessToken, 'GET', '/users?limit=50');
-  const buyersSeen = (leaderTeam.body?.data ?? []).filter((u) => u.role === 'media_buyer');
-  check('a team leader does not see media buyers at all', buyersSeen.length === 0, `${buyersSeen.length} visible`);
-
-  // The scope must survive a caller-supplied role filter.
-  const leaderProbe = await call(leader.accessToken, 'GET', '/users?role=media_buyer&limit=50');
-  check('?role=media_buyer cannot bypass the scope', (leaderProbe.body?.data ?? []).length === 0, `${leaderProbe.body?.data?.length} leaked`);
-
-  const leaderAgents = await call(leader.accessToken, 'GET', '/users?role=agent&limit=50');
-  check('a normal role filter still works for a leader', (leaderAgents.body?.data ?? []).length > 0, 'no agents returned');
-
-  const buyerById = await call(leader.accessToken, 'GET', `/users/${buyerId}`);
-  check('a team leader cannot open the media buyer by id', buyerById.status === 404, `status ${buyerById.status}`);
 
   const adminSeesBuyers = await call(admin.accessToken, 'GET', '/users?role=media_buyer&limit=50');
   check('an admin still sees media buyers', (adminSeesBuyers.body?.data ?? []).length === 2, `${adminSeesBuyers.body?.data?.length} found`);
+
+  // The role that was removed must not come back through a query string.
+  const retired = await call(admin.accessToken, 'GET', '/users?role=team_leader&limit=50');
+  check('the retired role is refused as a filter', retired.status === 400, `status ${retired.status}`);
 
   // =========================================================================
   section('Spreadsheet export — per role');
@@ -386,11 +367,6 @@ const run = async () => {
   check('admin can export', adminExport.ok, `status ${adminExport.status}`);
   check('admin export has a column list', Array.isArray(adminExport.body?.data?.columns) && adminExport.body.data.columns.length > 10, JSON.stringify(adminExport.body?.data?.columns?.length));
 
-  const leaderExport = await exportAs(leader);
-  check('team leader can export', leaderExport.ok, `status ${leaderExport.status}`);
-  const leaderBranches = new Set((leaderExport.body?.data?.rows ?? []).map((r) => r.branch));
-  check('leader export is one branch only', leaderBranches.size <= 1, `branches: ${[...leaderBranches].join(', ')}`);
-
   const agentExport = await exportAs(agent);
   check('agent can export', agentExport.ok, `status ${agentExport.status}`);
   const agentOwnersInFile = new Set((agentExport.body?.data?.rows ?? []).map((r) => r.assignedTo));
@@ -399,6 +375,8 @@ const run = async () => {
 
   const buyerExport = await exportAs(buyer);
   check('media buyer can export what it can read', buyerExport.ok, `status ${buyerExport.status}`);
+  const buyerBranches = new Set((buyerExport.body?.data?.rows ?? []).map((r) => r.branch));
+  check('media buyer export is one branch only', buyerBranches.size <= 1, `branches: ${[...buyerBranches].join(', ')}`);
 
   // Filters must reach the file, not just the screen.
   const filteredExport = await exportAs(admin, '?status=new');
@@ -424,8 +402,8 @@ const run = async () => {
   const notMine = (agentLeads.body?.data ?? []).filter((l) => String(l.assignedTo?._id ?? l.assignedTo) !== String(agent.user.id ?? agent.user._id));
   check('an agent still sees only their own leads', notMine.length === 0, `${notMine.length} foreign leads`);
 
-  const leaderStill = await call(leader.accessToken, 'POST', '/leads/distribute/unassigned');
-  check('a team leader can still distribute', leaderStill.ok, `status ${leaderStill.status}`);
+  const adminStill = await call(admin.accessToken, 'POST', '/leads/distribute/unassigned');
+  check('an admin can still distribute', adminStill.ok, `status ${adminStill.status}`);
 
   const metaLead = await call(admin.accessToken, 'POST', '/leads', {
     fullName: `Meta probe ${stamp}`, phone: `0599${stamp}`, branch: ajman._id, source: 'meta_instagram',

@@ -6,7 +6,6 @@
 
 export const ROLES = Object.freeze({
   ADMIN: 'admin',             // الإدارة العليا — full access, all branches
-  TEAM_LEADER: 'team_leader', // قائد الفريق — own branch, manages the sales team
   MEDIA_BUYER: 'media_buyer', // الميديا باير — own branch, runs the ad platforms
   AGENT: 'agent',             // موظف مبيعات — own leads only
 });
@@ -17,22 +16,21 @@ export const ROLE_VALUES = Object.values(ROLES);
  * Rank used for "can this user manage that user" checks. Higher = more power.
  *
  * A media buyer sits above an agent because they read the whole branch, but
- * below a team leader because they never touch the sales team or reassign a
- * lead. Keeping them at 2 means `requireLeader` (>= team_leader) still gates
- * every ownership-changing route without one extra check per route.
+ * still never reassigns a lead or changes who owns one: the centre runs with
+ * no rank between them and the administration, so everything that moves
+ * ownership is an admin's to do.
  */
 export const ROLE_RANK = Object.freeze({
   [ROLES.AGENT]: 1,
   [ROLES.MEDIA_BUYER]: 2,
-  [ROLES.TEAM_LEADER]: 3,
-  [ROLES.ADMIN]: 4,
+  [ROLES.ADMIN]: 3,
 });
 
 /** Roles whose visibility is a whole branch rather than their own leads. */
-export const BRANCH_WIDE_ROLES = Object.freeze([ROLES.TEAM_LEADER, ROLES.MEDIA_BUYER]);
+export const BRANCH_WIDE_ROLES = Object.freeze([ROLES.MEDIA_BUYER]);
 
 /** Roles that must be tied to a branch. Admins deliberately are not. */
-export const BRANCH_BOUND_ROLES = Object.freeze([ROLES.TEAM_LEADER, ROLES.MEDIA_BUYER, ROLES.AGENT]);
+export const BRANCH_BOUND_ROLES = Object.freeze([ROLES.MEDIA_BUYER, ROLES.AGENT]);
 
 /** Lead pipeline — دورة حياة العميل */
 export const LEAD_STATUS = Object.freeze({

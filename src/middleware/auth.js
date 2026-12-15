@@ -58,12 +58,18 @@ export function requireMinRole(minRole) {
 
 export const requireAdmin = requireRole(ROLES.ADMIN);
 
-/** Ownership and team management: team leaders and admins only. */
-export const requireLeader = requireMinRole(ROLES.TEAM_LEADER);
+/**
+ * Ownership and team management: admins only.
+ *
+ * This used to admit team leaders as well. With that rank gone from the
+ * centre, nobody sits between the branch and the administration, so moving a
+ * lead from one person to another is the administration's call.
+ */
+export const requireLeader = requireRole(ROLES.ADMIN);
 
 /**
- * Branch-wide reporting: adds media buyers, who need the same numbers a team
- * leader sees in order to judge which campaigns are worth the spend.
+ * Branch-wide reporting: admits media buyers, who need the branch's numbers
+ * in order to judge which campaigns are worth the spend.
  */
 export const requireBranchInsight = requireMinRole(ROLES.MEDIA_BUYER);
 
@@ -74,9 +80,8 @@ export const requireMediaBuyer = requireRole(ROLES.MEDIA_BUYER, ROLES.ADMIN);
  * Staffing the branch: who may open the user directory's controls at all.
  *
  * Listed by name rather than by rank, because the media buyer belongs here by
- * the centre's decision and not by seniority — they sit below a team leader in
- * ROLE_RANK yet the administration has handed them the hiring of the sales
- * team. What each of these three may actually do is decided per target in
- * users.routes.js; this only keeps agents out of the directory's write paths.
+ * the centre's decision and not by seniority — the administration has handed
+ * them the hiring of the sales team. What each may actually do is decided per
+ * target in users.routes.js; this only keeps agents out of the write paths.
  */
-export const requireTeamManager = requireRole(ROLES.ADMIN, ROLES.TEAM_LEADER, ROLES.MEDIA_BUYER);
+export const requireTeamManager = requireRole(ROLES.ADMIN, ROLES.MEDIA_BUYER);

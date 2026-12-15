@@ -57,7 +57,10 @@ async function main() {
   const db = mongoose.connection.db;
 
   const admin = await login('admin@tamkeentraining.com');
-  const leader = await login('khalid.leader@tamkeentraining.com');
+  // Was the Ajman team leader. That rank no longer exists, and everything it
+  // did here — entering a lead, handing one to an agent, reading the
+  // assignable list — is an admin's now.
+  const leader = admin;
   const buyer = await login('hassan.media@tamkeentraining.com');
   const agent = await login('ahmed.agent@tamkeentraining.com');
 
@@ -163,13 +166,14 @@ async function main() {
   const forced = await Lead.create({
     fullName: 'توزيع يدوي ليلاً', phone: nextPhone(), branch: ajman._id, source: 'phone',
   });
-  check('a leader can still distribute by hand during the pause',
+  check('an admin can still distribute by hand during the pause',
     (await assignLead(forced, { now: NIGHT, force: true })).assigned === true);
 
   // The late-lead sweep: an untouched lead older than the deadline moves on.
   const target = await Lead.findById(named.body.data._id);
-  const [a1] = (await call(leader.accessToken, 'GET', '/users/assignable')).body.data;
-  await call(leader.accessToken, 'POST', `/leads/${target._id}/assign`, { agentId: a1._id });
+  const [a1] = (await call(leader.accessToken, 'GET', `/users/assignable?branch=${ajman._id}`)).body.data;
+  const handed = await call(leader.accessToken, 'POST', `/leads/${target._id}/assign`, { agentId: a1._id });
+  check('the lead can be handed to an agent', handed.status === 200, `status ${handed.status}`);
 
   const assignedAt = new Date(DAY.getTime() - (LEAD_RESPONSE_MINUTES + 2) * 60000);
   await Lead.updateOne(
@@ -197,7 +201,7 @@ async function main() {
 
   // A lead that has been round the team is parked, not passed on for ever.
   const roundRobin = await Lead.findById(target._id);
-  const everyone = (await call(leader.accessToken, 'GET', '/users/assignable')).body.data;
+  const everyone = (await call(leader.accessToken, 'GET', `/users/assignable?branch=${ajman._id}`)).body.data;
   let passes = 1;
   for (let n = 0; n < 6 && passes < 5; n += 1) {
     // eslint-disable-next-line no-await-in-loop
@@ -215,7 +219,7 @@ async function main() {
   const parked = await Lead.findById(roundRobin._id).lean();
   // Parked either because the cap was reached or because the branch ran out
   // of agents who had not already had it. Both end the same way: back in the
-  // queue, with the leaders told.
+  // queue, with the administration told.
   check('a lead nobody answers ends up back in the unassigned queue',
     parked.assignedTo === null,
     `owner=${parked.assignedTo} passes=${(parked.previousAssignees ?? []).length} agents=${everyone.length}`);
@@ -324,8 +328,10 @@ async function main() {
     oneAgent.status === 200 && (oneAgent.body?.data?.agents ?? []).every((a) => String(a.agentId) === String(a1._id)),
     JSON.stringify(oneAgent.body?.data?.agents?.map((a) => a.name)));
 
-  const crossBranch = await call(leader.accessToken, 'GET', `/dashboard/workload?branch=${dubai._id}`);
-  check('a leader cannot aggregate another branch', crossBranch.status === 403, String(crossBranch.status));
+  // An admin reads every branch; the branch-bound check belongs to a role
+  // that is bound to one, which is now the media buyer.
+  const crossBranch = await call(buyer.accessToken, 'GET', `/dashboard/workload?branch=${dubai._id}`);
+  check('a media buyer cannot aggregate another branch', crossBranch.status === 403, String(crossBranch.status));
 
   // An admin narrowing to one branch. The id arrives as a string, and
   // Mongoose casts it for find() but not inside an aggregation pipeline — so
@@ -375,11 +381,12 @@ async function main() {
   check('the new agent lands in the buyer’s own branch',
     String(madeAgent.body?.data?.branch) === String(ajman._id), String(madeAgent.body?.data?.branch));
 
+  // The team leader rank is gone, so there is nothing above an agent for a
+  // media buyer to appoint — and the retired name must not be accepted back.
   const madeLeader = await call(buyer.accessToken, 'POST', '/users', {
     ...newAgent, email: `buyer.made.leader.${stamp}@tamkeentraining.com`, role: 'team_leader',
   });
-  check('a media buyer can create a team leader', madeLeader.status === 201,
-    `${madeLeader.status} ${JSON.stringify(madeLeader.body?.error ?? '')}`);
+  check('the retired role is refused outright', madeLeader.status === 400, String(madeLeader.status));
 
   const madeAdmin = await call(buyer.accessToken, 'POST', '/users', {
     ...newAgent, email: `buyer.made.admin.${stamp}@tamkeentraining.com`, role: 'admin',

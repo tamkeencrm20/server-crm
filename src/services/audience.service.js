@@ -40,7 +40,6 @@ export async function leadWatchers(lead, excludeId) {
     $or: [
       // Admins see every branch, so they are not filtered by one.
       { role: ROLES.ADMIN },
-      { role: ROLES.TEAM_LEADER, branch },
       { role: ROLES.MEDIA_BUYER, branch },
     ],
   });
@@ -54,22 +53,23 @@ export async function leadWatchers(lead, excludeId) {
  * Narrower than arrival on purpose. A branch can move a hundred leads
  * through "contacted" in a morning, and notifying the manager on each one
  * trains them to ignore the badge entirely — at which point the alerts that
- * matter are lost with the rest. Only the owning agent and their team leader
- * are told, and only the leader for changes someone else made.
+ * matter are lost with the rest. Only the owning agent is told, and only
+ * about a change somebody else made.
+ *
+ * This was the owning agent and their team leader. With that rank gone the
+ * leader's copy goes with it, rather than being handed to the administration
+ * — a hundred "contacted" a morning is exactly the flood the rule above
+ * exists to prevent, and it would be worse aimed at every branch at once.
  *
  * @param {object} lead
  * @param {string} actorId whoever made the change
  */
 export async function statusWatchers(lead, actorId) {
-  const branch = lead.branch?._id ?? lead.branch;
   const owner = lead.assignedTo?._id ?? lead.assignedTo;
 
-  const leaders = await idsOf({ role: ROLES.TEAM_LEADER, branch });
-
-  const recipients = [...leaders];
-  // The owner hears about a change they did not make themselves — a leader
-  // reassigning or a manager correcting a status behind their back.
-  if (owner) recipients.push(owner);
+  // The owner hears about a change they did not make themselves — a manager
+  // correcting a status, or a reassignment, behind their back.
+  const recipients = owner ? [owner] : [];
 
   return recipients.filter((id) => String(id) !== String(actorId));
 }
@@ -95,7 +95,6 @@ export async function enrolmentWatchers(lead, actorId) {
   const ids = await idsOf({
     $or: [
       { role: ROLES.ADMIN },
-      { role: ROLES.TEAM_LEADER, branch },
       { role: ROLES.MEDIA_BUYER, branch },
     ],
   });
@@ -103,10 +102,14 @@ export async function enrolmentWatchers(lead, actorId) {
   return actorId ? ids.filter((id) => String(id) !== String(actorId)) : ids;
 }
 
-/** Admins and the branch's team leaders: the escalation audience. */
-export async function escalationWatchers(lead) {
-  const branch = lead.branch?._id ?? lead.branch;
-  return idsOf({
-    $or: [{ role: ROLES.ADMIN }, { role: ROLES.TEAM_LEADER, branch }],
-  });
+/**
+ * Admins: the escalation audience.
+ *
+ * It was admins and the branch's team leaders. An escalation is the one
+ * place where losing that rank costs something real — somebody inside the
+ * branch used to catch it first — so these keep going all the way up rather
+ * than quietly going nowhere.
+ */
+export async function escalationWatchers() {
+  return idsOf({ role: ROLES.ADMIN });
 }

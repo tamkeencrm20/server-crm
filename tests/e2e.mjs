@@ -28,10 +28,12 @@ const admin = await login('admin@tamkeentraining.com');
 ok('admin signs in', admin.accessToken && admin.user.role === 'admin');
 ok('password hash is not returned', admin.user.passwordHash === undefined);
 
-const leaderAjman = await login('khalid.leader@tamkeentraining.com');
+// The team leader rank is gone. A media buyer is now the only role below an
+// admin that reads a whole branch, so the branch-wide checks run as one.
+const buyerAjman = await login('hassan.media@tamkeentraining.com');
 const agentAhmed = await login('ahmed.agent@tamkeentraining.com');
 const agentLayla = await login('layla.agent@tamkeentraining.com');
-ok('team leader signs in', leaderAjman.user.role === 'team_leader');
+ok('media buyer signs in', buyerAjman.user.role === 'media_buyer');
 ok('agent signs in', agentAhmed.user.role === 'agent');
 
 const bad = await call('/auth/login', { method: 'POST', body: { email: 'admin@tamkeentraining.com', password: 'wrong' } });
@@ -127,12 +129,12 @@ ok('same number in international format is also caught',
 
 console.log('\n=== 5. Role scoping ===');
 const adminLeads = await call('/leads?limit=100', { token: admin.accessToken });
-const leaderLeads = await call('/leads?limit=100', { token: leaderAjman.accessToken });
+const buyerLeads = await call('/leads?limit=100', { token: buyerAjman.accessToken });
 const ahmedLeads = await call('/leads?limit=100', { token: agentAhmed.accessToken });
 const laylaLeads = await call('/leads?limit=100', { token: agentLayla.accessToken });
 
 ok('admin sees all 9 leads', adminLeads.json.pagination.total === 9, `got ${adminLeads.json.pagination.total}`);
-ok('Ajman leader sees all 9 Ajman leads', leaderLeads.json.pagination.total === 9, `got ${leaderLeads.json.pagination.total}`);
+ok('Ajman media buyer sees all 9 Ajman leads', buyerLeads.json.pagination.total === 9, `got ${buyerLeads.json.pagination.total}`);
 ok('Ajman agent sees only his own 3', ahmedLeads.json.pagination.total === 3, `got ${ahmedLeads.json.pagination.total}`);
 ok('Dubai agent sees none of the Ajman leads', laylaLeads.json.pagination.total === 0, `got ${laylaLeads.json.pagination.total}`);
 
@@ -179,10 +181,13 @@ ok('client cannot forge a status_change entry', spoof.status === 400);
 
 console.log('\n=== 8. Reassignment + audit trail ===');
 const target = ahmedLeads.json.data[1];
-const reassign = await call(`/leads/${target._id}/assign`, { method: 'POST', token: leaderAjman.accessToken, body: { agentId: laylaLeads.json.data.length ? agentLayla.user.id : agentAhmed.user.id } });
-// Layla is in Dubai; leader should still be able to move within his own branch only.
-const audit = await call(`/leads/${target._id}/assignments`, { token: leaderAjman.accessToken });
-ok('assignment history is readable by the leader', audit.status === 200 && audit.json.data.length >= 1, JSON.stringify(audit.json).slice(0, 200));
+// Reassignment is an admin's to do now that nothing sits between a branch
+// and the administration.
+const reassign = await call(`/leads/${target._id}/assign`, { method: 'POST', token: admin.accessToken, body: { agentId: laylaLeads.json.data.length ? agentLayla.user.id : agentAhmed.user.id } });
+const buyerAssign = await call(`/leads/${target._id}/assign`, { method: 'POST', token: buyerAjman.accessToken, body: { agentId: agentAhmed.user.id } });
+ok('a media buyer cannot reassign', buyerAssign.status === 403, `got ${buyerAssign.status}`);
+const audit = await call(`/leads/${target._id}/assignments`, { token: admin.accessToken });
+ok('assignment history is readable by an admin', audit.status === 200 && audit.json.data.length >= 1, JSON.stringify(audit.json).slice(0, 200));
 console.log('   audit reason:', audit.json.data?.[0]?.reason);
 
 const agentAudit = await call(`/leads/${myLead._id}/assignments`, { token: agentAhmed.accessToken });
@@ -227,7 +232,7 @@ ok('the conversion-rate headline is gone', o.conversionRate === undefined, Strin
 ok('revenue attributed from the enrolment', o.revenue === 3500, `got ${o.revenue}`);
 ok('trend has one point per day', ov.json.data.trend.length === 30, `got ${ov.json.data.trend.length}`);
 
-const agents = await call('/dashboard/agents', { token: leaderAjman.accessToken });
+const agents = await call('/dashboard/agents', { token: buyerAjman.accessToken });
 ok('agent leaderboard is scoped to the branch', agents.json.data.length === 3, `got ${agents.json.data.length}`);
 console.log('   top agent:', JSON.stringify(agents.json.data[0]?.name), agents.json.data[0]?.leads, 'leads');
 
@@ -243,8 +248,8 @@ ok('agent received lead-assigned notifications', notifs.json.pagination.total >=
 ok('notifications are bilingual', Boolean(notifs.json.data[0]?.title?.ar && notifs.json.data[0]?.title?.en), JSON.stringify(notifs.json.data[0]?.title));
 console.log('   sample:', notifs.json.data[0]?.title?.ar, '|', notifs.json.data[0]?.title?.en);
 
-const enrolNotif = await call('/notifications', { token: leaderAjman.accessToken });
-ok('leader was told about the enrolment', enrolNotif.json.data.some((n) => n.type === 'lead_enrolled'));
+const enrolNotif = await call('/notifications', { token: buyerAjman.accessToken });
+ok('the media buyer was told about the enrolment', enrolNotif.json.data.some((n) => n.type === 'lead_enrolled'));
 
 console.log('\n=== 12. Meta webhook security ===');
 const wh = await fetch(`${API}/meta/webhook`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ object: 'page', entry: [] }) });

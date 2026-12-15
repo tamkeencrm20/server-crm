@@ -9,7 +9,6 @@ const isBranchWide = (role) => BRANCH_WIDE_ROLES.includes(role);
  * Data visibility rules, in one place:
  *
  *   admin        -> every branch, every lead
- *   team_leader  -> their own branch only
  *   media_buyer  -> their own branch only, read-only
  *   agent        -> only leads assigned to them
  *
@@ -22,20 +21,9 @@ export function leadScopeFilter(user) {
   return { assignedTo: user._id };
 }
 
-/**
- * Same idea for the user directory, with one extra rule.
- *
- * A team leader runs the sales team, not the branch's marketing. The media
- * buyer reports to the administration, so they are filtered out of a leader's
- * directory entirely rather than merely being read-only there — a row with no
- * working controls just invites the question of why it is shown at all.
- */
+/** Same idea for the user directory. */
 export function userScopeFilter(user) {
   if (user.role === ROLES.ADMIN) return {};
-
-  if (user.role === ROLES.TEAM_LEADER) {
-    return { branch: user.branch?._id ?? user.branch, role: { $ne: ROLES.MEDIA_BUYER } };
-  }
 
   if (isBranchWide(user.role)) return { branch: user.branch?._id ?? user.branch };
   return { _id: user._id };
@@ -63,11 +51,16 @@ export function canModifyLead(user, lead) {
   return canAccessLead(user, lead);
 }
 
-/** Admins may reassign anywhere; leaders only inside their own branch. */
-export function assertCanAssignWithin(user, branchId) {
+/**
+ * Reassignment is the administration's to do.
+ *
+ * The branch argument is kept so callers read the same as before; there is
+ * no longer a rank that may reassign inside one branch but not another, so
+ * once the caller is an admin there is nothing left to narrow.
+ */
+export function assertCanAssignWithin(user, _branchId) {
   if (user.role === ROLES.ADMIN) return;
-  if (user.role !== ROLES.TEAM_LEADER) throw forbidden('Only team leaders and admins can reassign leads');
-  if (idOf(user.branch) !== idOf(branchId)) throw forbidden('You can only reassign leads inside your own branch');
+  throw forbidden('Only admins can reassign leads');
 }
 
 /**

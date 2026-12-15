@@ -24,7 +24,6 @@ import {
   mapGraphLeadToDraft,
   resolveBranch,
   branchCodeForPage,
-  branchCodeForForm,
   tokenForPage,
 } from '../../services/meta.service.js';
 import { intakeLead } from '../../services/lead.service.js';
@@ -225,42 +224,25 @@ export async function ingestEvent(event, { fieldData } = {}) {
  * @returns {Promise<mongoose.Types.ObjectId|undefined>}
  */
 async function resolveLeadBranch(draft, { pageId, formId } = {}) {
-  // Deliberately NOT the customer's own answer.
+  // The Facebook page decides, and nothing else does.
   //
-  // It used to come first, and that is what sent Ajman's campaigns to Dubai.
-  // The form asks something like "which emirate are you in?", a customer in
-  // Dubai who tapped an Ajman ad answers Dubai, and the lead left the branch
-  // that paid for it. Where someone lives is not which branch is running the
-  // campaign, and the two were being treated as the same fact.
+  // Not the customer's own answer. That used to come first, and it is what
+  // sent Ajman's campaigns to Dubai: the form asks which emirate someone is
+  // in, a customer in Dubai who tapped an Ajman ad answers Dubai, and the
+  // lead left the branch that paid for it. Where a person lives is not which
+  // branch is running the campaign. Their answer is still kept on branchRaw,
+  // so an agent can read it and move the lead by hand when they really do
+  // want the other branch; what it no longer does is route.
   //
-  // The answer is still kept, on branchRaw, so an agent can see it and move
-  // the lead by hand when the person really does want the other branch. What
-  // it no longer does is route.
+  // Not the form's name either. Reading a branch out of it looks helpful
+  // until a course is named after a city — "دورة دبي للتصميم", run from the
+  // Ajman page — and the guess quietly outranks the page that is actually
+  // paying. A page belongs to one branch as a matter of fact; a name only
+  // ever resembles one.
   //
-  // Order: the form, then the page, then the only branch there is.
-
-  const formLabel = branchCodeForForm(formId);
-  if (formLabel) {
-    const branch = await resolveBranch(formLabel);
-    if (branch) return { branch: branch._id, via: 'META_FORM_BRANCHES' };
-    logger.warn(
-      `META_FORM_BRANCHES maps form ${formId} to "${formLabel}", which matches no active branch`,
-    );
-  }
-
-  // The form's own name, when it carries the branch — "تسجيل — عجمان" needs
-  // no configuration, and a centre that names its forms that way has already
-  // written the mapping down once.
-  if (draft.meta?.formName) {
-    const branch = await resolveBranch(draft.meta.formName);
-    if (branch) return { branch: branch._id, via: 'form name' };
-  }
-
-  // Matched the same way a form answer is: by code, by name or by city, in
-  // either language. Whoever fills in META_PAGE_BRANCHES is reading a page
-  // name off Facebook and writing the branch they mean — "عجمان" and
-  // "ajman" are the same answer, and demanding the internal code would turn
-  // a reasonable entry into leads that silently arrive with no branch.
+  // Matched by code, by name or by city, in either language: whoever fills
+  // in META_PAGE_BRANCHES is reading a page name off Facebook and writing
+  // the branch they mean, and "عجمان" and "ajman" are the same answer.
   const pageLabel = branchCodeForPage(pageId);
   if (pageLabel) {
     const branch = await resolveBranch(pageLabel);
@@ -274,9 +256,8 @@ async function resolveLeadBranch(draft, { pageId, formId } = {}) {
   if (active.length === 1) return { branch: active[0]._id, via: 'only branch' };
 
   logger.warn(
-    `Lead from form ${formId ?? 'unknown'} (page ${pageId ?? 'unknown'}) has no branch: it is ` +
-      'listed in neither META_FORM_BRANCHES nor META_PAGE_BRANCHES and its name names no branch. ' +
-      'It will wait in the unassigned queue.',
+    `Lead from page ${pageId ?? 'unknown'} (form ${formId ?? 'unknown'}) has no branch: ` +
+      'the page is not listed in META_PAGE_BRANCHES. It will wait in the unassigned queue.',
   );
   return { branch: undefined, via: undefined };
 }

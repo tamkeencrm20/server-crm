@@ -7,6 +7,7 @@ import { leadScopeFilter } from '../../middleware/scope.js';
 import { ROLES } from '../../config/constants.js';
 import { asyncHandler, forbidden, notFound } from '../../utils/errors.js';
 import * as dash from './dashboard.service.js';
+import { conversionEventHealth } from '../../services/metaConversions.service.js';
 
 const router = Router();
 router.use(authenticate);
@@ -118,6 +119,23 @@ router.get(
     const p = q(req);
     const data = await dash.getSourceBreakdown(scopeFor(req.user, p.branch), dash.resolveRange(p));
     res.json({ success: true, data });
+  }),
+);
+
+/*
+  Whether the feedback loop to Meta is actually closed.
+
+  The media buyer's whole case for a campaign now depends on events this
+  server sends, so the state of that queue is reporting, not plumbing: a
+  token that expired on Tuesday means Wednesday's numbers in Ads Manager are
+  wrong, and nobody would otherwise know until the campaign had been judged
+  on them. Counts and the last error only — no lead, no contact details.
+*/
+router.get(
+  '/meta-feedback',
+  requireBranchInsight,
+  asyncHandler(async (_req, res) => {
+    res.json({ success: true, data: await conversionEventHealth() });
   }),
 );
 

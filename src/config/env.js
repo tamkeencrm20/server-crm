@@ -47,6 +47,45 @@ const schema = z.object({
    * came from is the reliable answer.
    */
   META_PAGE_BRANCHES: z.string().optional(),
+
+  /*
+    Telling Meta what became of each lead.
+
+    Without this the loop is open: Meta delivers a name and a number and never
+    learns whether the centre reached them, whether they were interested, or
+    whether they enrolled. From Ads Manager every campaign then looks alike,
+    and the media buyer is comparing cost per lead when the question is cost
+    per student.
+
+    Separate from the page tokens above. Those read leads out of a page; this
+    one writes events to a dataset, and is generated in Events Manager under
+    the dataset's own Conversions API section.
+  */
+
+  /** The dataset (formerly pixel) id the CRM events belong to. */
+  META_DATASET_ID: z.string().optional(),
+
+  /** The dataset's Conversions API access token. */
+  META_CAPI_TOKEN: z.string().optional(),
+
+  /**
+   * A test code from the Test Events tab. Set it and events land there
+   * instead of counting, which is how the connection is proved without
+   * teaching the model anything. Leave it unset in production.
+   */
+  META_CAPI_TEST_CODE: z.string().optional(),
+
+  /** The name Events Manager shows against these events. */
+  META_CAPI_SOURCE_NAME: z.string().default('Tamkeen CRM'),
+
+  /**
+   * Off by default, so a deploy that happens to carry a token cannot start
+   * sending events at an account nobody has set up to receive them.
+   */
+  META_CAPI_ENABLED: z
+    .enum(['true', 'false'])
+    .default('false')
+    .transform((v) => v === 'true'),
   TIKTOK_FORM_BRANCHES: z.string().optional(),
 
   /**
@@ -177,6 +216,9 @@ export const env = Object.freeze({
   metaPageBranches: jsonMap(raw.META_PAGE_BRANCHES, 'META_PAGE_BRANCHES'),
   tiktokFormBranches: jsonMap(raw.TIKTOK_FORM_BRANCHES, 'TIKTOK_FORM_BRANCHES'),
   metaConfigured: Boolean(metaSecrets(raw).length > 0 && raw.META_VERIFY_TOKEN),
+  // Sending stages back needs a dataset of its own and a token of its own;
+  // the page tokens that read leads in cannot write events out.
+  metaCapiConfigured: Boolean(raw.META_CAPI_ENABLED && raw.META_DATASET_ID && raw.META_CAPI_TOKEN),
   // The app secret alone decides whether TikTok deliveries can be trusted;
   // the verify token guards a route TikTok never calls, so it is not required.
   tiktokConfigured: Boolean(raw.TIKTOK_APP_SECRET),

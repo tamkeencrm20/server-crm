@@ -12,6 +12,7 @@ import {
   notifyStatusChanged,
 } from './notification.service.js';
 import { enrolmentWatchers, leadWatchers, statusWatchers } from './audience.service.js';
+import { recordRawLead, recordStatusChange } from './metaConversions.service.js';
 import { emitTo, room } from './realtime.js';
 import {
   ACTIVITY_TYPE,
@@ -190,6 +191,16 @@ export async function intakeLead(
       .catch((err) => logger.error('Could not notify the branch about a new lead', err));
   }
 
+  // Tell Meta the lead arrived.
+  //
+  // This is the first stage of the funnel and the one the rest is measured
+  // against: Meta expects one of these for every lead it delivered, so that
+  // the later stages read as a proportion of something rather than as a
+  // handful of unexplained events. Does nothing for a lead Meta did not send.
+  recordRawLead(lead).catch((err) =>
+    logger.error('Could not record the raw lead stage for Meta', err),
+  );
+
   emitTo([room.branch(String(lead.branch)), room.admins()], 'lead:created', {
     leadId: String(lead._id),
     fullName: lead.fullName,
@@ -296,6 +307,15 @@ export async function changeLeadStatus(lead, nextStatus, actor, extra = {}) {
     note: extra.note,
     scheduledFor: lead.nextFollowUpAt,
   });
+
+  // And tell Meta, for the leads Meta sent.
+  //
+  // Not awaited and never allowed to throw: an ad network being unreachable
+  // is not a reason an agent cannot mark someone interested. The row is
+  // written here and posted by the job, so nothing is lost either way.
+  recordStatusChange(lead, nextStatus, now).catch((err) =>
+    logger.error('Could not record a stage change for Meta', err),
+  );
 
   if (WON_STATUSES.includes(nextStatus)) {
     // An enrolment is its own event, and it is the one people are waiting

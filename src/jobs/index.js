@@ -13,6 +13,7 @@ import {
 import Assignment from '../models/Assignment.js';
 import { distributeUnassigned, reassignLateLeads } from '../services/distribution.service.js';
 import { retryFailedEvents } from '../modules/meta/meta.routes.js';
+import { flushConversionEvents } from '../services/metaConversions.service.js';
 
 /**
  * The scheduled half of the automation. Everything here is idempotent — a job
@@ -174,6 +175,18 @@ export function startJobs() {
     cron.schedule('0 * * * *', () => staleLeadAlerts().catch((e) => logger.error('staleLeadAlerts failed', e)), tz),
     cron.schedule('*/10 * * * *', () => retryUnassigned().catch((e) => logger.error('retryUnassigned failed', e)), tz),
     cron.schedule('*/20 * * * *', () => retryFailedMetaEvents().catch((e) => logger.error('retryFailedMetaEvents failed', e)), tz),
+
+    /*
+      Lead stages back to Meta.
+
+      Meta asks for at least once a day and prefers real time. Five minutes is
+      the compromise: fast enough that the media buyer sees the morning's
+      calls reflected the same morning, slow enough that a busy hour is a few
+      batched calls rather than one per status change. It is the retry as
+      well — a failed row is picked up by the next pass, so a token that
+      expires overnight costs minutes of delay rather than a day of events.
+    */
+    cron.schedule('*/5 * * * *', () => flushConversionEvents().catch((e) => logger.error('flushConversionEvents failed', e)), tz),
     cron.schedule('* * * * *', () => lateLeadSweep().catch((e) => logger.error('lateLeadSweep failed', e)), tz),
     cron.schedule('30 3 * * *', () => nightlyUpkeep().catch((e) => logger.error('nightlyUpkeep failed', e)), tz),
   ];

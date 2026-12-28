@@ -18,9 +18,9 @@ import Branch from '../models/Branch.js';
 import User from '../models/User.js';
 import Assignment from '../models/Assignment.js';
 import Activity from '../models/Activity.js';
-import { ROLES, LEAD_SOURCE, IMPORT_ROW_STATUS, IMPORT_MAX_ROWS, ACTIVITY_TYPE } from '../config/constants.js';
+import { ROLES, LEAD_SOURCE, LEAD_STATUS, IMPORT_ROW_STATUS, IMPORT_MAX_ROWS, ACTIVITY_TYPE } from '../config/constants.js';
 import { normalizePhone } from '../utils/phone.js';
-import { FIELD_ALIASES, readFieldByAliases } from './leadFields.js';
+import { FIELD_ALIASES, normalizeKey, readFieldByAliases } from './leadFields.js';
 import { intakeLead } from './lead.service.js';
 import { badRequest, forbidden } from '../utils/errors.js';
 import { notifyLeadsImported } from './notification.service.js';
@@ -32,17 +32,105 @@ const IMPORT_ALIASES = Object.freeze({
   note: ['note', 'notes', 'comment', 'remarks', 'ملاحظة', 'ملاحظات', 'تعليق'],
   status: ['status', 'stage', 'حالة', 'الحالة', 'المرحلة'],
   dealValue: ['value', 'amount', 'price', 'paid', 'قيمة', 'المبلغ', 'السعر', 'مدفوع'],
-  createdAt: ['date', 'created', 'signup', 'تاريخ', 'التاريخ', 'تاريخ التسجيل'],
+  /*
+    "تاريخ التسجيل" used to live here as well as under registeredAt. A header
+    cannot mean two things, and of the two this is the weaker claim: a column
+    headed "registration date" in a past-customer export is the date the
+    person registered, not the date the row was written.
+  */
+  createdAt: ['date', 'created', 'signup', 'تاريخ', 'التاريخ'],
+
+  /** The programme the person actually signed up for. */
+  enrolledCourse: [
+    'enrolled course', 'enrolled program', 'enrolled programme', 'registered course',
+    'registered program', 'registered programme', 'enrolment', 'enrollment',
+    'البرنامج المسجل', 'البرنامج المسجل به', 'برنامج التسجيل',
+    'الدورة المسجلة', 'الدورة المسجل بها', 'التسجيل',
+  ],
+
+  dateOfBirth: [
+    'date of birth', 'birth date', 'birthdate', 'dob', 'birthday',
+    'تاريخ الميلاد', 'الميلاد', 'تاريخ ميلاد', 'تاريخ الميلاد الهجري',
+  ],
+
+  /** Which emirate the person lives in. Never routes — see branchRaw. */
+  emirate: [
+    'emirate', 'the emirate',
+    'الامارة', 'الإمارة', 'امارة', 'إمارة', 'اي امارة', 'أي إمارة', 'الإماره', 'الاماره',
+  ],
+
+  /** When the person first got in touch with the centre. */
+  firstContact: [
+    'first contact', 'first contact date', 'date of first contact', 'contacted on',
+    'تاريخ اول تواصل', 'تاريخ أول تواصل', 'اول تواصل', 'أول تواصل', 'تاريخ التواصل',
+  ],
+
+  /** When they registered. A row carrying one is a registration. */
+  registeredAt: [
+    'registration date', 'date of registration', 'enrolment date', 'enrollment date',
+    'registered on', 'تاريخ التسجيل', 'تاريخ الاشتراك', 'تاريخ التسجيل بالدورة',
+  ],
 });
 
 /**
+ * Read a date out of a spreadsheet cell.
+ *
+ * Sheets hand over three different things for the same column: a real Date
+ * when the cell was formatted as one, Excel's day number when it was not, and
+ * free text when somebody typed it. All three have to survive, and anything
+ * that is not a date at all has to come back as undefined rather than as
+ * 1970 — a wrong date on a customer file is worse than no date.
+ */
+function readDate(value) {
+  if (value == null || value === '') return undefined;
+  if (value instanceof Date) return Number.isNaN(value.getTime()) ? undefined : value;
+
+  const text = String(value).trim();
+  if (!text) return undefined;
+
+  /*
+    Excel's serial day number: days since 1899-12-30. Only accepted in the
+    range a human date falls in, so an id column that happens to be numeric
+    does not become a birthday.
+  */
+  if (/^\d{1,5}(\.\d+)?$/.test(text)) {
+    const serial = Number(text);
+    if (serial > 1 && serial < 60000) {
+      const ms = Math.round((serial - 25569) * 86400 * 1000);
+      const d = new Date(ms);
+      return Number.isNaN(d.getTime()) ? undefined : d;
+    }
+    return undefined;
+  }
+
+  // Day-first, the way the Gulf writes dates: 03/04/2026 is 3 April.
+  const dmy = text.match(/^(\d{1,2})[/\-.](\d{1,2})[/\-.](\d{4})$/);
+  if (dmy) {
+    const [, d, m, y] = dmy;
+    const parsed = new Date(Date.UTC(Number(y), Number(m) - 1, Number(d)));
+    return Number.isNaN(parsed.getTime()) ? undefined : parsed;
+  }
+
+  const parsed = new Date(text);
+  return Number.isNaN(parsed.getTime()) ? undefined : parsed;
+}
+
+/**
  * Normalise one spreadsheet row into the alias-matched shape the mapper reads.
- * Keys are lowercased and trimmed so "Full Name " and "full_name" agree.
+ *
+ * Folded with normalizeKey, the same function the aliases are folded with.
+ *
+ * This used to lowercase and trim and nothing else, while every alias went
+ * through the full fold — so a header had to agree with an alias on hamzas,
+ * separators and diacritics to be found at all. A column headed "الإمارة"
+ * could never match the alias "الامارة", because the alias was folded to the
+ * plain alef and the header was not. Several Arabic columns were only being
+ * read at all because some shorter alias happened to be a substring of them.
  */
 function normaliseRow(row) {
   const flat = {};
   for (const [k, v] of Object.entries(row ?? {})) {
-    const key = String(k).toLowerCase().trim();
+    const key = normalizeKey(k);
     if (!key) continue;
     flat[key] = v == null ? '' : String(v).trim();
   }
@@ -171,6 +259,32 @@ export async function importLeads(
     const email = readFieldByAliases(flat, IMPORT_ALIASES.email);
     const note = readFieldByAliases(flat, IMPORT_ALIASES.note);
 
+    /*
+      The rest of a past-customer file.
+
+      A centre's own export carries far more than a name and a number: which
+      programme brought the person in, which one they ended up on, when they
+      first rang, when they registered, their emirate and their date of birth.
+      All of it used to be dropped on the floor, and the agent opening the lead
+      saw a bare name with no idea the person had already been a customer.
+    */
+    const enrolledCourse = readFieldByAliases(flat, IMPORT_ALIASES.enrolledCourse);
+    const emirate = readFieldByAliases(flat, IMPORT_ALIASES.emirate);
+    const dateOfBirth = readDate(readFieldByAliases(flat, IMPORT_ALIASES.dateOfBirth));
+    const firstContactedAt = readDate(readFieldByAliases(flat, IMPORT_ALIASES.firstContact));
+    const registeredAt = readDate(readFieldByAliases(flat, IMPORT_ALIASES.registeredAt));
+
+    /*
+      A row with a registration date is a registration.
+
+      Left as `new`, the enrolment would sit on the record as a date nobody
+      counts: it would be missing from the enrolment figures, from the course
+      breakdown and from the customer file's registration count, which is the
+      whole reason the column was asked for. The date is the centre's own
+      record of what happened, so the row is created as what it already is.
+    */
+    const alreadyEnrolled = Boolean(registeredAt);
+
     if (dryRun) {
       results.push({ row: rowNumber, status: IMPORT_ROW_STATUS.CREATED, name: fullName, phone });
       summary.created += 1;
@@ -184,6 +298,17 @@ export async function importLeads(
           phone,
           email: email || undefined,
           courseRaw: courseRaw || undefined,
+          enrolledCourse: enrolledCourse || undefined,
+          dateOfBirth,
+          // The emirate the person gave, kept where every other
+          // customer-supplied place name is kept. It is read, never routed:
+          // the branch is the uploader's to choose.
+          branchRaw: emirate || undefined,
+          firstContactedAt,
+          // Someone already contacted is not waiting at zero attempts. The
+          // follow-up reports read this, not the date.
+          ...(firstContactedAt ? { contactAttempts: 1 } : {}),
+          ...(alreadyEnrolled ? { status: LEAD_STATUS.ENROLLED, enrolledAt: registeredAt } : {}),
           branch: target.branchId,
           source: leadSource,
           // A spreadsheet is an old list unless the uploader says these are

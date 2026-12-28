@@ -47,14 +47,69 @@ export async function notifyMany(userIds, payload) {
 // Ready-made notifications for the events the spec calls out.
 // ---------------------------------------------------------------------------
 
+/*
+  Where the lead came from, in both languages.
+
+  An agent picking up the bell wants to know whether this is someone who
+  tapped an advert a minute ago or a name off a spreadsheet, because the two
+  are answered differently — the first is still holding their phone. The
+  frontend has these labels too, but a notification is written once, on the
+  server, and stored in both languages.
+*/
+const SOURCE_AR = Object.freeze({
+  meta_facebook: 'فيسبوك',
+  meta_instagram: 'إنستجرام',
+  tiktok: 'تيك توك',
+  snapchat: 'سناب شات',
+  website: 'الموقع الإلكتروني',
+  walk_in: 'زيارة مباشرة',
+  phone: 'اتصال هاتفي',
+  referral: 'ترشيح',
+  import: 'ملف مرفوع',
+  manual: 'إدخال يدوي',
+});
+
+const SOURCE_EN = Object.freeze({
+  meta_facebook: 'Facebook',
+  meta_instagram: 'Instagram',
+  tiktok: 'TikTok',
+  snapchat: 'Snapchat',
+  website: 'Website',
+  walk_in: 'Walk-in',
+  phone: 'Phone call',
+  referral: 'Referral',
+  import: 'Uploaded file',
+  manual: 'Entered by hand',
+});
+
+/** The source as a person reads it, in one language. */
+const sourceLabel = (lead, locale) =>
+  (locale === 'ar' ? SOURCE_AR : SOURCE_EN)[lead?.source] ?? lead?.source ?? null;
+
 export function notifyLeadAssigned(agentId, lead) {
+  /*
+    The source leads the body, before the name.
+
+    An agent reads the first few words of a bell item and nothing else, and
+    "Facebook" tells them this person tapped an advert minutes ago and is
+    still holding their phone. A name off an uploaded file is the same
+    notification otherwise, and is not the same call.
+  */
+  const ar = sourceLabel(lead, 'ar');
+  const en = sourceLabel(lead, 'en');
+  const campaign = lead.meta?.campaignName || lead.meta?.formName || null;
+
   return notify({
     user: agentId,
     type: NOTIFICATION_TYPE.LEAD_ASSIGNED,
     title: { ar: 'عميل جديد تم إسناده إليك', en: 'A new lead was assigned to you' },
     body: {
-      ar: `${lead.fullName} — ${lead.courseRaw || 'استفسار عام'}`,
-      en: `${lead.fullName} — ${lead.courseRaw || 'General enquiry'}`,
+      ar: [ar, lead.fullName, lead.courseRaw || 'استفسار عام', campaign]
+        .filter(Boolean)
+        .join(' · '),
+      en: [en, lead.fullName, lead.courseRaw || 'General enquiry', campaign]
+        .filter(Boolean)
+        .join(' · '),
     },
     lead: lead._id,
     link: `/leads/${lead._id}`,
@@ -143,14 +198,21 @@ export function notifyLeadEnrolled(recipientIds, lead, agentName) {
  * how a manager ends up with sixty unactionable alerts a day.
  */
 export function notifyLeadArrived(recipientIds, lead, agentName) {
+  // Same reasoning as notifyLeadAssigned: the source leads, because it is
+  // what tells a manager scanning the bell whether this is live traffic from
+  // an advert or a name somebody typed in.
+  const campaign = lead.meta?.campaignName || lead.meta?.formName || null;
+
   return notifyMany(recipientIds, {
     type: NOTIFICATION_TYPE.LEAD_ASSIGNED,
     title: { ar: 'عميل جديد في الفرع', en: 'A new lead in the branch' },
     body: {
-      ar: `${lead.fullName} — ${lead.courseRaw || 'استفسار عام'}` +
-        (agentName ? ` · إلى ${agentName}` : ' · غير موزَّع'),
-      en: `${lead.fullName} — ${lead.courseRaw || 'General enquiry'}` +
-        (agentName ? ` · to ${agentName}` : ' · unassigned'),
+      ar: [sourceLabel(lead, 'ar'), lead.fullName, lead.courseRaw || 'استفسار عام', campaign]
+        .filter(Boolean)
+        .join(' · ') + (agentName ? ` · إلى ${agentName}` : ' · غير موزَّع'),
+      en: [sourceLabel(lead, 'en'), lead.fullName, lead.courseRaw || 'General enquiry', campaign]
+        .filter(Boolean)
+        .join(' · ') + (agentName ? ` · to ${agentName}` : ' · unassigned'),
     },
     lead: lead._id,
     link: `/leads/${lead._id}`,

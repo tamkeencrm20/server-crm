@@ -5,6 +5,7 @@ import Lead from '../../models/Lead.js';
 import User from '../../models/User.js';
 import {
   DEFAULT_TIMEZONE,
+  INBOUND_AD_SOURCES,
   INTERESTED_STATUSES,
   LEAD_RESPONSE_MINUTES,
   LEAD_STATUS,
@@ -14,6 +15,28 @@ import {
   TERMINAL_STATUSES,
   WON_STATUSES,
 } from '../../config/constants.js';
+
+/*
+  Minutes from a lead arriving to the first contact attempt — or null when
+  that is not a meaningful number.
+
+  A past customer uploaded from the centre's own records carries the date
+  they were actually first rung, which is usually months before the row was
+  created here. Subtracting the two gives a large negative, and an average
+  that swallows a few of those stops meaning anything: one historical upload
+  of three thousand names could drag a branch's "average response" below
+  zero. Excluded rather than clamped to zero, because the centre never
+  responded in no time at all — it responded before the record existed, and
+  the honest answer is that there is no response time to report.
+*/
+const RESPONSE_MINUTES = {
+  $let: {
+    vars: {
+      m: { $divide: [{ $subtract: ['$firstContactedAt', '$createdAt'] }, 60000] },
+    },
+    in: { $cond: [{ $lt: ['$$m', 0] }, null, '$$m'] },
+  },
+};
 
 /**
  * Every KPI the management dashboard shows. All of them take the same
@@ -133,7 +156,7 @@ export async function getOverview(scope, range) {
         { $match: { ...match, firstContactedAt: { $ne: null } } },
         {
           $project: {
-            minutes: { $divide: [{ $subtract: ['$firstContactedAt', '$createdAt'] }, 60000] },
+            minutes: RESPONSE_MINUTES,
           },
         },
         {
@@ -268,7 +291,7 @@ export async function getAgentPerformance(scope, range, limit = 20) {
           $avg: {
             $cond: [
               CONTACTED,
-              { $divide: [{ $subtract: ['$firstContactedAt', '$createdAt'] }, 60000] },
+              RESPONSE_MINUTES,
               null,
             ],
           },
@@ -342,7 +365,7 @@ export async function getBranchPerformance(scope, range) {
 
 /** Which campaigns and courses are actually producing enrolments. */
 export async function getSourceBreakdown(scope, range) {
-  const [bySource, byCourse, byCampaign, byPlatform] = await Promise.all([
+  const [bySource, byCourse, byCampaign, byPlatform, byIntake] = await Promise.all([
     Lead.aggregate([
       { $match: rangeMatch(scope, range.start, range.end) },
       {
@@ -427,9 +450,71 @@ export async function getSourceBreakdown(scope, range) {
         },
       },
     ]),
+    /*
+      How an advert's leads reached the system: delivered by the platform, or
+      typed and uploaded by the team.
+
+      Both are real leads from the same advert, and both carry the same
+      `source`, so a single "Facebook: 60" hides the question the media buyer
+      is actually asking — whether the integration is bringing the leads in,
+      or whether somebody is exporting them from Ads Manager every morning and
+      pasting them into a spreadsheet because it is not.
+
+      A lead the platform delivered carries the platform's own lead id. Nothing
+      else writes one: not the import, not the manual form. That id is the
+      distinction, rather than the source or who created the record, because a
+      spreadsheet row can be marked "from Facebook" by whoever uploads it, and
+      usually is.
+    */
+    Lead.aggregate([
+      {
+        $match: {
+          ...rangeMatch(scope, range.start, range.end),
+          source: { $in: INBOUND_AD_SOURCES },
+        },
+      },
+      {
+        $group: {
+          _id: '$source',
+          leads: { $sum: 1 },
+          direct: {
+            $sum: { $cond: [{ $ifNull: ['$meta.leadgenId', false] }, 1, 0] },
+          },
+          enrolled: { $sum: { $cond: [{ $eq: ['$status', LEAD_STATUS.ENROLLED] }, 1, 0] } },
+          directEnrolled: {
+            $sum: {
+              $cond: [
+                {
+                  $and: [
+                    { $ifNull: ['$meta.leadgenId', false] },
+                    { $eq: ['$status', LEAD_STATUS.ENROLLED] },
+                  ],
+                },
+                1,
+                0,
+              ],
+            },
+          },
+        },
+      },
+      {
+        $project: {
+          _id: 0,
+          source: '$_id',
+          leads: 1,
+          enrolled: 1,
+          direct: 1,
+          directEnrolled: 1,
+          // Named for what it is: put in by a person, from the same advert.
+          manual: { $subtract: ['$leads', '$direct'] },
+          manualEnrolled: { $subtract: ['$enrolled', '$directEnrolled'] },
+        },
+      },
+      { $sort: { leads: -1 } },
+    ]),
   ]);
 
-  return { bySource, byCourse, byCampaign, byPlatform };
+  return { bySource, byCourse, byCampaign, byPlatform, byIntake };
 }
 
 /** Live team state for the "who is on shift" strip. */
@@ -542,7 +627,7 @@ export async function getAgentWorkload(scope, range, { agentId } = {}) {
           $avg: {
             $cond: [
               CONTACTED,
-              { $divide: [{ $subtract: ['$firstContactedAt', '$createdAt'] }, 60000] },
+              RESPONSE_MINUTES,
               null,
             ],
           },
@@ -601,12 +686,36 @@ export async function getAgentWorkload(scope, range, { agentId } = {}) {
   };
 }
 
+/*
+  One campaign name, folded.
+
+  Grouping and addressing have to agree. The list folds case and whitespace
+  so a name entered two ways in the ads manager is one campaign; if the detail
+  page then matched the displayed spelling exactly, clicking the row would open
+  a subset of the row and the two pages would disagree about the same campaign.
+  Both use this.
+*/
+const CAMPAIGN_KEY = { $toLower: { $trim: { input: '$meta.campaignName' } } };
+
+/** The same fold, applied to a name arriving from the browser. */
+const campaignKey = (name) => String(name ?? '').trim().toLowerCase();
+
 /**
  * Campaign-by-campaign results, for the media buyer.
  *
- * Grouped on the campaign name *and* the network: the same name is often
- * reused across Meta and TikTok, and reporting them as one line is how a
- * campaign that only works on one platform gets killed everywhere.
+ * One line per campaign name, with the networks it ran on listed inside it.
+ *
+ * It used to be one line per name *and* network, so a campaign running on
+ * Meta and TikTok appeared twice, and a media buyer scrolling for "دبلومة
+ * المحاسبة" found it in two places with two sets of numbers and no total.
+ * Folding them together without keeping the split would have been worse —
+ * a campaign that works on one platform and not the other reads as mediocre
+ * on both — so each row now carries its per-network breakdown, and the
+ * headline figure is the campaign as a whole.
+ *
+ * The name is folded to lower case and trimmed for grouping, the same way
+ * courses are, so "Digital Marketing" and "digital marketing " from two ad
+ * sets are one campaign. One real spelling is kept for display.
  *
  * `untouched` is the number nobody has called yet. It belongs next to the
  * spend figures because a campaign whose leads are never answered looks
@@ -622,9 +731,13 @@ export async function getCampaignPerformance(scope, range, { network } = {}) {
 
   const rows = await Lead.aggregate([
     { $match: match },
+    // Per name *and* network first, so the split survives the fold.
     {
       $group: {
-        _id: { campaign: '$meta.campaignName', network: '$meta.network' },
+        _id: { key: CAMPAIGN_KEY, network: '$meta.network' },
+        // Trimmed, because which spelling $first lands on is arbitrary and a
+        // name carrying a stray trailing space is the one it must not show.
+        name: { $first: { $trim: { input: '$meta.campaignName' } } },
         leads: { $sum: 1 },
         contacted: { $sum: { $cond: [CONTACTED, 1, 0] } },
         interested: {
@@ -642,11 +755,40 @@ export async function getCampaignPerformance(scope, range, { network } = {}) {
         lastLeadAt: { $max: '$createdAt' },
       },
     },
+    // Then the campaign as a whole, carrying its networks with it.
+    {
+      $group: {
+        _id: '$_id.key',
+        name: { $first: '$name' },
+        leads: { $sum: '$leads' },
+        contacted: { $sum: '$contacted' },
+        interested: { $sum: '$interested' },
+        notInterested: { $sum: '$notInterested' },
+        untouched: { $sum: '$untouched' },
+        enrolled: { $sum: '$enrolled' },
+        revenue: { $sum: '$revenue' },
+        firstLeadAt: { $min: '$firstLeadAt' },
+        lastLeadAt: { $max: '$lastLeadAt' },
+        networks: {
+          $push: {
+            network: '$_id.network',
+            leads: '$leads',
+            contacted: '$contacted',
+            interested: '$interested',
+            enrolled: '$enrolled',
+            untouched: '$untouched',
+            revenue: '$revenue',
+          },
+        },
+      },
+    },
     {
       $project: {
         _id: 0,
-        campaign: '$_id.campaign',
-        network: '$_id.network',
+        // The folded key, for addressing the campaign without depending on
+        // which spelling happened to be kept for display.
+        key: '$_id',
+        campaign: '$name',
         leads: 1,
         contacted: 1,
         interested: 1,
@@ -656,6 +798,7 @@ export async function getCampaignPerformance(scope, range, { network } = {}) {
         revenue: 1,
         firstLeadAt: 1,
         lastLeadAt: 1,
+        networks: 1,
         contactRate: pct('$contacted', '$leads'),
         interestRate: pct('$interested', '$leads'),
         conversionRate: pct('$enrolled', '$leads'),
@@ -664,6 +807,10 @@ export async function getCampaignPerformance(scope, range, { network } = {}) {
     },
     { $sort: { leads: -1 } },
   ]);
+
+  // Strongest platform first inside each row, so the eye lands on where the
+  // campaign actually worked.
+  for (const row of rows) row.networks.sort((a, b) => b.leads - a.leads);
 
   // The averages the detail page compares a single campaign against. Computed
   // from the same rows the caller is allowed to see, so a team leader's
@@ -701,13 +848,18 @@ export async function getCampaignPerformance(scope, range, { network } = {}) {
  * the sales team, its daily shape, and how it compares with the rest.
  *
  * The campaign is addressed by name because that is all the ad networks give
- * us — there is no campaign collection. The name is matched exactly, not by
- * regex, so a campaign called "KPI (2026)" cannot be mistaken for a pattern.
+ * us — there is no campaign collection. The name is compared, never used as a
+ * pattern, so a campaign called "KPI (2026)" cannot be mistaken for a regex.
+ *
+ * Matched on the folded name, the same fold the list groups by, so the detail
+ * covers exactly the row that was clicked — every spelling of the name and, by
+ * default, every network it ran on. Pass `network` to narrow it to one.
  */
 export async function getCampaignDetail(scope, range, { campaign, network }) {
   const match = {
     ...rangeMatch(scope, range.start, range.end),
-    'meta.campaignName': campaign,
+    'meta.campaignName': { $nin: [null, ''] },
+    $expr: { $eq: [CAMPAIGN_KEY, campaignKey(campaign)] },
     ...(network ? { 'meta.network': network } : {}),
   };
 
@@ -731,7 +883,7 @@ export async function getCampaignDetail(scope, range, { campaign, network }) {
             $avg: {
               $cond: [
                 CONTACTED,
-                { $divide: [{ $subtract: ['$firstContactedAt', '$createdAt'] }, 60000] },
+                RESPONSE_MINUTES,
                 null,
               ],
             },
@@ -856,10 +1008,10 @@ export async function getCampaignDetail(scope, range, { campaign, network }) {
     // be said rather than "6.2%", which means nothing on its own.
     comparison: {
       campaigns: avg.campaigns,
-      rankByLeads: all.campaigns.findIndex((c) => c.campaign === campaign) + 1 || null,
+      rankByLeads: all.campaigns.findIndex((c) => c.key === campaignKey(campaign)) + 1 || null,
       rankByConversion:
         [...all.campaigns].sort((a, b) => b.conversionRate - a.conversionRate)
-          .findIndex((c) => c.campaign === campaign) + 1 || null,
+          .findIndex((c) => c.key === campaignKey(campaign)) + 1 || null,
       average: avg,
       vsAverage: {
         leads: delta(totals.leads, avg.leadsPerCampaign),
@@ -944,7 +1096,7 @@ export async function getAgentDetail(scope, range, agentId) {
             $avg: {
               $cond: [
                 CONTACTED,
-                { $divide: [{ $subtract: ['$firstContactedAt', '$createdAt'] }, 60000] },
+                RESPONSE_MINUTES,
                 null,
               ],
             },

@@ -72,12 +72,41 @@ export async function intakeLead(
     is the same person asking twice. A trainee enrolling on a second diploma
     needs a second record, so the lookup is not run at all.
   */
-  const existing = allowDuplicate
+  const matched = allowDuplicate
     ? null
     : await findDuplicate({
         phone: draft.phone,
         metaLeadgenId: draft.meta?.leadgenId,
       });
+
+  /*
+    Someone who has already enrolled and comes back is a second registration,
+    not a repeat enquiry.
+
+    The duplicate guard exists so two agents never ring one person about the
+    same thing. That reasoning stops at the point of sale: a trainee who
+    finished a diploma in Ajman and signs up for another in Dubai is doing
+    exactly what the centre wants, and merging it into the first record made
+    the second one disappear — the person read as one registration, the
+    course they had just paid for was never on their file, and the enrolment
+    was missing from every count that mattered.
+
+    Only a lead that actually enrolled qualifies. One still being chased is
+    the case the guard is for, and stays protected.
+
+    Dropped to null rather than handled here, so the second registration goes
+    down the same path as any other new lead: created, logged, distributed,
+    announced. A branch of its own would be a second copy of all of that,
+    quietly drifting from the first.
+  */
+  const isFurtherRegistration = Boolean(matched) && WON_STATUSES.includes(matched.status);
+  if (isFurtherRegistration) {
+    logger.info(
+      `Phone matches lead ${matched._id}, which is already enrolled — recording a second registration`,
+    );
+  }
+
+  const existing = isFurtherRegistration ? null : matched;
 
   if (existing) {
     if (throwOnDuplicate) {
@@ -129,7 +158,9 @@ export async function intakeLead(
     branch: lead.branch,
     actor: createdBy,
     type: ACTIVITY_TYPE.SYSTEM,
-    note: `Lead created from ${lead.source}`,
+    note: isFurtherRegistration
+      ? `A further registration for someone already enrolled — from ${lead.source}`
+      : `Lead created from ${lead.source}`,
     isSystem: !createdBy,
   });
 

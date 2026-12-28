@@ -72,6 +72,20 @@ const leadSchema = new mongoose.Schema(
      * text and the dashboard groups by it.
      */
     courseRaw: { type: String, trim: true },
+    /*
+      The programme actually signed up for, which is often not the one the
+      advert was about: someone answers a marketing advert, is talked through
+      the options, and enrols on accounting. Kept apart from courseRaw so the
+      media buyer's figures stay honest — the advert gets credit for the lead,
+      not for a course it never mentioned — and so the registrar can see what
+      the person is actually enrolled on.
+    */
+    enrolledCourse: { type: String, trim: true },
+    /*
+      Date of birth, carried on past-customer uploads. Stored, never required:
+      an advert form does not ask for it and a lead without one is normal.
+    */
+    dateOfBirth: { type: Date },
     branch: { type: mongoose.Schema.Types.ObjectId, ref: 'Branch', index: true },
     branchRaw: { type: String, trim: true },
 
@@ -181,10 +195,19 @@ leadSchema.index({ isCold: 1, branch: 1, createdAt: -1 });
 leadSchema.index({ nextFollowUpAt: 1, status: 1 });
 leadSchema.index({ fullName: 'text', email: 'text', courseRaw: 'text' });
 
-/** Minutes between the lead arriving and the first contact attempt. */
+/**
+ * Minutes between the lead arriving and the first contact attempt.
+ *
+ * Null when the contact came before the record did. That is not a fast
+ * response, it is a past customer whose file carries the day the centre
+ * actually rang them — months before anybody typed the row in. Subtracting
+ * the two gave a large negative number, which the profile rendered as
+ * "-80,809 min" and every average quietly absorbed.
+ */
 leadSchema.virtual('responseMinutes').get(function () {
   if (!this.firstContactedAt) return null;
-  return Math.round((this.firstContactedAt - this.createdAt) / 60000);
+  const minutes = Math.round((this.firstContactedAt - this.createdAt) / 60000);
+  return minutes < 0 ? null : minutes;
 });
 
 leadSchema.virtual('isOpen').get(function () {

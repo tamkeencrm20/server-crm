@@ -73,6 +73,9 @@ const listQuerySchema = z.object({
   source: z.enum(LEAD_SOURCE_VALUES).optional(),
   branch: objectId.optional(),
   courseRaw: z.string().trim().max(160).optional(),
+  // The campaign a lead came from, so the campaign page can hand over the
+  // leads behind its figures instead of only describing them.
+  campaign: z.string().trim().max(300).optional(),
   assignedTo: z.union([objectId, z.literal('unassigned'), z.literal('me')]).optional(),
   search: z.string().trim().max(120).optional(),
   // Kept as text, not coerced. z.coerce.date() turns "2026-12-13" into UTC
@@ -124,6 +127,19 @@ function buildLeadFilter(req, p) {
   // asked for — anchored and case-insensitive, which is what makes the
   // dashboard's course tiles clickable through to the leads behind them.
   if (p.courseRaw) filter.courseRaw = { $regex: `^${escapeRegex(p.courseRaw)}$`, $options: 'i' };
+  /*
+    Anchored and escaped, so a campaign called "KPI (2026)" is a name and not
+    a pattern. Case and surrounding whitespace are ignored, matching the fold
+    the campaign pages group by: a name that reads as one campaign on the
+    analytics page has to open as one list here, and an ad set that entered
+    the name with a trailing space is still the same campaign.
+  */
+  if (p.campaign) {
+    filter['meta.campaignName'] = {
+      $regex: `^\\s*${escapeRegex(p.campaign.trim())}\\s*$`,
+      $options: 'i',
+    };
+  }
 
   // Admins may narrow to a branch; everyone else is already narrowed by scope.
   if (p.branch && req.user.role === ROLES.ADMIN) filter.branch = p.branch;

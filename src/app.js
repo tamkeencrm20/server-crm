@@ -91,6 +91,17 @@ export function createApp() {
          * like a server that was never redeployed. One unauthenticated number
          * tells the two apart.
          */
+        /*
+          Whether the feedback half is switched on, and which Graph version
+          everything is spoken against. Both for the same reason as the counts
+          below: a boolean and a version string give away nothing, and they
+          are the only way to tell "the variables were added and the service
+          restarted" from "the dashboard says they are there and the running
+          process never saw them" — which look identical from the outside and
+          are the two things that actually go wrong at deploy time.
+        */
+        metaFeedbackConfigured: env.metaCapiConfigured,
+        graphVersion: env.META_GRAPH_VERSION,
         metaPagesMapped: Object.keys(env.metaPageBranches).length,
         metaPageTokens: Object.keys(env.metaPageTokens).length,
 

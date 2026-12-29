@@ -30,7 +30,20 @@ const schema = z.object({
   META_APP_SECRETS: z.string().optional(),
   META_VERIFY_TOKEN: z.string().optional(),
   META_PAGE_ACCESS_TOKEN: z.string().optional(),
-  META_GRAPH_VERSION: z.string().default('v21.0'),
+  /*
+    The Graph version every Meta call is made against, inbound and outbound.
+
+    Meta guarantees a version for two years and then stops honouring it — and
+    does not fail the call, it quietly serves the next usable version instead.
+    So an out-of-date default is not an outage anyone notices; it is the
+    integration behaving like a version nobody chose. The Conversions API
+    guide is blunter still: events sent against a deprecated version may be
+    discarded.
+
+    v21.0 expired on 21 January 2027. v27.0 is current, and is the version
+    Events Manager writes into the endpoint it generates for this account.
+  */
+  META_GRAPH_VERSION: z.string().default('v27.0'),
 
   /**
    * A page access token belongs to one page, so a single token cannot fetch

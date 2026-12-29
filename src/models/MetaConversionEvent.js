@@ -48,6 +48,18 @@ const metaConversionEventSchema = new mongoose.Schema(
      */
     leadgenId: { type: String, required: true, index: true },
 
+    /**
+     * The Facebook page the lead came from, which decides where the event
+     * goes: the branches advertise from separate business accounts, and a
+     * dataset belongs to one account.
+     *
+     * Stored rather than resolved once, because it is a fact about the lead.
+     * Which dataset that page maps to is configuration, and stays in the
+     * configuration — so correcting a wrong mapping fixes the events still
+     * waiting, instead of leaving them addressed to the wrong account.
+     */
+    pageId: { type: String, index: true },
+
     /** The funnel stage, in the centre's own words. Free text, per Meta. */
     eventName: { type: String, required: true, trim: true },
 

@@ -78,6 +78,30 @@ const schema = z.object({
   /** The dataset (formerly pixel) id the CRM events belong to. */
   META_DATASET_ID: z.string().optional(),
 
+  /**
+   * Which dataset each Facebook page's leads belong to, as
+   * {"<page_id>": "<dataset_id>"}.
+   *
+   * The centre's two branches advertise from two separate business accounts,
+   * and a dataset belongs to one of them. A lead id minted by Dubai's ad
+   * account means nothing to Ajman's dataset — Meta takes the event and
+   * cannot attach it to any campaign, which is the integration's worst
+   * failure because it reports as success.
+   *
+   * Only needed where a second account exists. Left unset, every event goes
+   * to META_DATASET_ID as before.
+   */
+  META_PAGE_DATASETS: z.string().optional(),
+
+  /**
+   * The access token for each dataset, as {"<dataset_id>": "<token>"}.
+   *
+   * A token is issued by the business that owns the dataset, so two datasets
+   * in two accounts cannot share one. META_CAPI_TOKEN stays the fallback for
+   * any dataset not listed here.
+   */
+  META_DATASET_TOKENS: z.string().optional(),
+
   /** The dataset's Conversions API access token. */
   META_CAPI_TOKEN: z.string().optional(),
 
@@ -231,7 +255,15 @@ export const env = Object.freeze({
   metaConfigured: Boolean(metaSecrets(raw).length > 0 && raw.META_VERIFY_TOKEN),
   // Sending stages back needs a dataset of its own and a token of its own;
   // the page tokens that read leads in cannot write events out.
-  metaCapiConfigured: Boolean(raw.META_CAPI_ENABLED && raw.META_DATASET_ID && raw.META_CAPI_TOKEN),
+  metaPageDatasets: jsonMap(raw.META_PAGE_DATASETS, 'META_PAGE_DATASETS'),
+  metaDatasetTokens: jsonMap(raw.META_DATASET_TOKENS, 'META_DATASET_TOKENS'),
+  // Configured when there is somewhere to send and something to send with:
+  // either the single-account pair, or a per-page map that names datasets.
+  metaCapiConfigured: Boolean(
+    raw.META_CAPI_ENABLED &&
+      ((raw.META_DATASET_ID && raw.META_CAPI_TOKEN) ||
+        Object.keys(jsonMap(raw.META_PAGE_DATASETS, 'META_PAGE_DATASETS')).length > 0),
+  ),
   // The app secret alone decides whether TikTok deliveries can be trusted;
   // the verify token guards a route TikTok never calls, so it is not required.
   tiktokConfigured: Boolean(raw.TIKTOK_APP_SECRET),

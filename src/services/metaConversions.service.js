@@ -72,8 +72,41 @@ const STAGE_FOR_STATUS = Object.freeze({
 });
 
 /** True when this is configured enough to send anything at all. */
-export const capiConfigured = () =>
-  Boolean(env.META_CAPI_ENABLED && env.META_DATASET_ID && env.META_CAPI_TOKEN);
+export const capiConfigured = () => env.metaCapiConfigured;
+
+/**
+ * Which dataset a page's leads belong to.
+ *
+ * The centre's two branches advertise from two separate business accounts,
+ * and a dataset belongs to one account. A lead id minted by one account means
+ * nothing to the other's dataset — and this is the integration's worst way to
+ * fail, because Meta answers 200, the event appears in Events Manager, and it
+ * is attached to no campaign. Everything on our side reports success while
+ * the number the media buyer came for is never produced.
+ *
+ * So where a page is not mapped and a map exists, the event is retired rather
+ * than sent somewhere it cannot count. Sending it to the wrong account is not
+ * the safer of the two mistakes: it is the one nobody would ever notice.
+ *
+ * With no map configured at all, everything goes to META_DATASET_ID, which is
+ * the single-account setup this started as.
+ */
+export function datasetForPage(pageId) {
+  const map = env.metaPageDatasets;
+  if (Object.keys(map).length === 0) return env.META_DATASET_ID || null;
+  if (!pageId) return null;
+  return map[String(pageId)] ?? null;
+}
+
+/**
+ * The token that may write to a dataset.
+ *
+ * Issued by the business that owns it, so two datasets in two accounts cannot
+ * share one. META_CAPI_TOKEN remains the fallback, which keeps a
+ * single-account setup working with nothing new configured.
+ */
+export const tokenForDataset = (datasetId) =>
+  env.metaDatasetTokens[String(datasetId)] ?? env.META_CAPI_TOKEN ?? null;
 
 /**
  * Is this a lead Meta can match?
@@ -154,6 +187,7 @@ export async function recordStage(lead, eventName, when = new Date()) {
         $setOnInsert: {
           lead: lead._id,
           leadgenId: lead.meta.leadgenId,
+          pageId: lead.meta.pageId ?? undefined,
           eventName,
           eventTime: at,
           status: CAPI_STATUS.PENDING,
@@ -241,16 +275,16 @@ export function serialiseBody(events, testEventCode) {
  * malformed, so every row in a failed batch is marked failed and retried,
  * and only a clean response marks them sent.
  */
-async function sendBatch(rows, leadsById) {
+async function sendBatch(rows, leadsById, { datasetId, token }) {
   const events = rows.map((row) => buildEvent(row, leadsById.get(String(row.lead))));
-  const url = `${GRAPH}/${env.META_GRAPH_VERSION}/${env.META_DATASET_ID}/events`;
+  const url = `${GRAPH}/${env.META_GRAPH_VERSION}/${datasetId}/events`;
   const now = new Date();
   const ids = rows.map((r) => r._id);
 
   let res;
   let payload;
   try {
-    res = await fetch(`${url}?access_token=${encodeURIComponent(env.META_CAPI_TOKEN)}`, {
+    res = await fetch(`${url}?access_token=${encodeURIComponent(token)}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: serialiseBody(events, env.META_CAPI_TEST_CODE),
@@ -264,7 +298,7 @@ async function sendBatch(rows, leadsById) {
         $inc: { attempts: 1 },
       },
     );
-    logger.error('Could not reach the Conversions API', err);
+    logger.error(`Could not reach the Conversions API for dataset ${datasetId}`, err);
     return { sent: 0, failed: rows.length };
   }
 
@@ -282,7 +316,7 @@ async function sendBatch(rows, leadsById) {
         $inc: { attempts: 1 },
       },
     );
-    logger.error(`Conversions API refused ${rows.length} events: ${message}`);
+    logger.error(`Conversions API refused ${rows.length} events for dataset ${datasetId}: ${message}`);
     return { sent: 0, failed: rows.length };
   }
 
@@ -345,22 +379,72 @@ export async function flushConversionEvents({ limit = 500 } = {}) {
     .lean();
   const leadsById = new Map(leads.map((l) => [String(l._id), l]));
 
+  /*
+    Sorted by destination before anything is sent.
+
+    A batch goes to one dataset with one token, so two branches cannot share
+    one. Rows whose page maps nowhere are retired here rather than sent: see
+    datasetForPage for why the wrong account is the worse mistake.
+  */
+  const byDataset = new Map();
+  const unroutable = [];
+  for (const row of rows) {
+    const datasetId = datasetForPage(row.pageId);
+    const token = datasetId ? tokenForDataset(datasetId) : null;
+    if (!datasetId || !token) {
+      unroutable.push({ row, datasetId });
+      continue;
+    }
+    const key = `${datasetId}`;
+    if (!byDataset.has(key)) byDataset.set(key, { datasetId, token, rows: [] });
+    byDataset.get(key).rows.push(row);
+  }
+
+  if (unroutable.length > 0) {
+    await MetaConversionEvent.updateMany(
+      { _id: { $in: unroutable.map((u) => u.row._id) } },
+      {
+        $set: {
+          status: CAPI_STATUS.SKIPPED,
+          skippedReason: unroutable[0].datasetId
+            ? 'No access token configured for this page\'s dataset'
+            : 'This page is not mapped to a dataset, and the wrong account would not count',
+        },
+      },
+    );
+    logger.warn(
+      `Conversions API: ${unroutable.length} event(s) had nowhere to go — ` +
+        `pages ${[...new Set(unroutable.map((u) => u.row.pageId ?? 'unknown'))].join(', ')}`,
+    );
+  }
+
   let sent = 0;
   let failed = 0;
-  for (let i = 0; i < rows.length; i += BATCH) {
-    const result = await sendBatch(rows.slice(i, i + BATCH), leadsById);
-    sent += result.sent;
-    failed += result.failed;
-    // A refused batch is usually refused for a reason that applies to the
-    // next one too — an expired token above all. Stop and let the retry job
-    // come back rather than spending the backlog against a dead credential.
-    if (result.failed > 0) break;
+  for (const { datasetId, token, rows: group } of byDataset.values()) {
+    for (let i = 0; i < group.length; i += BATCH) {
+      const result = await sendBatch(group.slice(i, i + BATCH), leadsById, { datasetId, token });
+      sent += result.sent;
+      failed += result.failed;
+      // A refused batch is usually refused for a reason that applies to the
+      // next one too — an expired token above all. Give up on this dataset
+      // and move to the next, rather than spending its backlog against a
+      // dead credential. One account's expired token must not stop the other.
+      if (result.failed > 0) break;
+    }
   }
 
   if (sent > 0 || failed > 0) {
-    logger.info(`Conversions API: ${sent} events sent, ${failed} failed`);
+    logger.info(
+      `Conversions API: ${sent} events sent, ${failed} failed, ` +
+        `across ${byDataset.size} dataset(s)`,
+    );
   }
-  return { sent, failed, retired: tooOld.modifiedCount + exhausted.modifiedCount };
+  return {
+    sent,
+    failed,
+    unroutable: unroutable.length,
+    retired: tooOld.modifiedCount + exhausted.modifiedCount,
+  };
 }
 
 /** What the media buyer needs to know: is the loop closed, and since when. */
@@ -371,10 +455,46 @@ export async function conversionEventHealth() {
     MetaConversionEvent.findOne({ status: CAPI_STATUS.FAILED }).sort({ lastAttemptAt: -1 }).select('lastAttemptAt lastError lastErrorCode').lean(),
   ]);
 
+  /*
+    Per page as well as in total.
+
+    With two accounts a single set of totals hides the failure that matters:
+    one branch's token expires, its events stop, and the other branch's
+    traffic keeps the headline figures healthy. The media buyer would see a
+    working integration and a campaign quietly going unoptimised.
+  */
+  const perPage = await MetaConversionEvent.aggregate([
+    { $group: { _id: { pageId: '$pageId', status: '$status' }, n: { $sum: 1 } } },
+  ]);
+
+  const routes = new Map();
+  for (const row of perPage) {
+    const pageId = row._id.pageId ?? null;
+    const key = String(pageId);
+    if (!routes.has(key)) {
+      routes.set(key, {
+        pageId,
+        datasetId: datasetForPage(pageId),
+        branch: pageId ? (env.metaPageBranches[String(pageId)] ?? null) : null,
+        sent: 0,
+        pending: 0,
+        failed: 0,
+        skipped: 0,
+      });
+    }
+    const r = routes.get(key);
+    if (row._id.status in r) r[row._id.status] = row.n;
+  }
+
   const counts = Object.fromEntries(byStatus.map((r) => [r._id, r.n]));
   return {
     configured: capiConfigured(),
     datasetId: env.META_DATASET_ID ? String(env.META_DATASET_ID) : null,
+    datasetCount: new Set([
+      ...Object.values(env.metaPageDatasets),
+      ...(env.META_DATASET_ID ? [env.META_DATASET_ID] : []),
+    ]).size,
+    routes: [...routes.values()].sort((a, b) => b.sent + b.failed - (a.sent + a.failed)),
     testMode: Boolean(env.META_CAPI_TEST_CODE),
     counts: {
       pending: counts.pending ?? 0,
